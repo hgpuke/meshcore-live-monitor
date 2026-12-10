@@ -139,6 +139,53 @@ void trace_ring(lv_layer_t* layer, Point center, int radius, int width, uint32_t
     }
 }
 
+bool draw_trace(lv_layer_t* layer, Point from, Point to, uint32_t color, uint32_t outline,
+                lv_opa_t opacity, bool verified) {
+    const int width = verified ? 4 : 3;
+    const double length = std::hypot(to.x - from.x, to.y - from.y);
+    const bool ring = length <= short_trace_px;
+    const Point center{(from.x + to.x) / 2, (from.y + to.y) / 2};
+    const int radius = ring ? 8 + int(std::ceil(length / 2)) : 0;
+    lv_area_t bounds;
+    if (ring) {
+        const int extent = radius + 1;
+        if (!visible(center, extent)) return false;
+        bounds = {px(center.x) - extent, px(center.y) - extent,
+                  px(center.x) + extent, px(center.y) + extent};
+    } else {
+        const int margin = width + 2;
+        double first = 0, last = 1;
+        if (!clip_line(from, to, margin, first, last)) return false;
+        bounds = {int(std::floor(std::min(from.x, to.x))) - margin,
+                  int(std::floor(std::min(from.y, to.y))) - margin,
+                  int(std::ceil(std::max(from.x, to.x))) + margin,
+                  int(std::ceil(std::max(from.y, to.y))) + margin};
+    }
+
+    // Composite the fixed stroke and casing together before applying the trace's fade.
+    // The parent clip limits each temporary layer to the current display strip.
+    const auto& clip = layer->_clip_area;
+    bounds = {std::max(bounds.x1, clip.x1), std::max(bounds.y1, clip.y1),
+              std::min(bounds.x2, clip.x2), std::min(bounds.y2, clip.y2)};
+    if (bounds.x1 > bounds.x2 || bounds.y1 > bounds.y2) return true;
+    auto* stroke = lv_draw_layer_create(layer, LV_COLOR_FORMAT_ARGB8888, &bounds);
+    if (!stroke) return false;
+    if (ring) {
+        trace_ring(stroke, center, radius + 1, width + 2, outline, LV_OPA_COVER, verified);
+        trace_ring(stroke, center, radius, width - 1, color, LV_OPA_COVER, verified);
+    } else {
+        const int dash = verified ? 0 : 9;
+        line(stroke, from, to, outline, width + 2, LV_OPA_COVER * 3 / 4, dash);
+        line(stroke, from, to, color, width, LV_OPA_COVER, dash);
+    }
+    lv_draw_image_dsc_t dsc;
+    lv_draw_image_dsc_init(&dsc);
+    dsc.src = stroke;
+    dsc.opa = opacity;
+    lv_draw_layer(layer, &dsc, &bounds);
+    return true;
+}
+
 void text(lv_layer_t* layer, const lv_font_t* font, int x, int y, int width,
           const char* value, uint32_t color, lv_text_align_t align = LV_TEXT_ALIGN_LEFT) {
     lv_draw_label_dsc_t dsc;
@@ -306,10 +353,15 @@ void Scene::update_trace(const Link& link, int64_t now_ms) {
         return;
     }
     if (!link.from->location || !link.to->location) return;
-    if (trace != traces_.end()) traces_.erase(trace);
-    else ++traces_created_;
+    Link refreshed = link;
+    if (trace != traces_.end()) {
+        if (now_ms - trace->last_activity_ms < trace_lifetime_ms) refreshed.type = trace->link.type;
+        traces_.erase(trace);
+    } else {
+        ++traces_created_;
+    }
     if (traces_.size() == max_traces) traces_.pop_front();
-    traces_.push_back({link, web_mercator(*link.from->location), web_mercator(*link.to->location), now_ms});
+    traces_.push_back({refreshed, web_mercator(*link.from->location), web_mercator(*link.to->location), now_ms});
 }
 
 void Scene::frame(int64_t now_ms, SourceState state, bool live, const TrafficStats& stats) {
@@ -386,32 +438,16 @@ void Scene::draw_map(lv_layer_t* layer) {
 
     traces_visible_ = 0;
     for (const auto kind : {Evidence::Inferred, Evidence::Verified}) {
-        const bool verified = kind == Evidence::Verified;
-        const int intensity = verified ? 246 : 220;
-        const int width = verified ? 4 : 3;
         for (const auto& trace : traces_) {
             if (trace.link.evidence != kind) continue;
             const auto age = time_ms_ - trace.last_activity_ms;
             const auto remaining = std::clamp(trace_lifetime_ms - age, int64_t{0}, trace_lifetime_ms);
-            const auto opacity = static_cast<uint8_t>(px(intensity * std::sqrt(double(remaining) / trace_lifetime_ms)));
-            if (opacity < 3) continue;
-            const auto from = view_.screen(trace.from);
-            const auto to = view_.screen(trace.to);
-            const auto length = std::hypot(to.x - from.x, to.y - from.y);
-            const auto color = packet_color(theme, trace.link.type);
-            if (length <= short_trace_px) {
-                const Point center{(from.x + to.x) / 2, (from.y + to.y) / 2};
-                const int radius = 8 + int(std::ceil(length / 2));
-                if (!visible(center, radius + 1)) continue;
-                // Place the short-hop mark outside both endpoint markers at this zoom.
-                trace_ring(layer, center, radius + 1, width + 2, theme.link_outline, opacity, verified);
-                trace_ring(layer, center, radius, width - 1, color, opacity, verified);
-                ++traces_visible_;
-            } else {
-                const int dash = verified ? 0 : 9;
-                line(layer, from, to, theme.link_outline, width + 2, opacity * 3 / 4, dash);
-                traces_visible_ += line(layer, from, to, color, width, opacity, dash);
-            }
+            const auto opacity = static_cast<lv_opa_t>((LV_OPA_COVER * remaining + trace_lifetime_ms / 2) /
+                                                       trace_lifetime_ms);
+            if (opacity <= LV_OPA_MIN) continue;
+            traces_visible_ += draw_trace(layer, view_.screen(trace.from), view_.screen(trace.to),
+                                          packet_color(theme, trace.link.type), theme.link_outline,
+                                          opacity, kind == Evidence::Verified);
         }
     }
 

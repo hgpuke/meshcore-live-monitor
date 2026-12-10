@@ -2,13 +2,13 @@
 
 Linuxprototypen är byggd. Från projektkatalogen startar `./build/meshcore-monitor --speed 10` Replay och `./build/meshcore-monitor --live` försöker ansluta till Meshat.
 
-Emulatorn startar med ljust tema. **T** växlar mellan ljust och mörkt. Vyn sparar upp till 256 geografiska trafikspår. Ny aktivitet i endera riktningen förnyar samma spår, som tonar ut på 180 sekunder enligt `trace_lifetime_ms` i `src/linux/scene.cpp`. En verifierad länk är heldragen och en härledd länk är streckad.
+Emulatorn startar med ljust tema. **T** växlar mellan ljust och mörkt. Vyn sparar upp till 256 geografiska trafikspår. Linje eller ring och kontrastkant blandas först ihop med fasta färger. Spåret tonar sedan linjärt från 100 till 0 procents opacitet under 180 sekunder enligt `trace_lifetime_ms` i `src/linux/scene.cpp`. Ny aktivitet i endera riktningen återställer opaciteten och behåller den aktiva spårfärgen. En verifierad länk är heldragen och en härledd länk är streckad.
 
 Länkar som täcks av sina ändpunkters nodmarkörer visas nu som en heldragen eller streckad ring runt deras geografiska mittpunkt. I tiominutersfilen kommer de första tre pakethändelserna utan positionerbara länkar. Sätt `MESHMON_TRACE_DEBUG=1` vid felsökning för att skilja mottagna länkhändelser från skapade, aktiva, ritade och utgångna spår i terminalen.
 
 ## Verifierat
 
-- `trace_replay` kontrollerar renderade pixlar för en kort verifierad och en längre härledd länk från originalinspelningen i båda teman. Testet täcker uttoning från 0 till 179 sekunder, rensning vid 180 sekunder samt zoomning och panorering.
+- `trace_replay` jämför renderade pixlar med en linjär blandning av samma spår och kartbakgrund i båda teman. Testet kontrollerar färgen efter förnyad trafik, rensning vid 180 sekunder samt zoomning och panorering.
 - CTest täcker avkodning, signaturer, prefixkollisioner, Flood, Direct, kartprojektion och full uppspelning i SDL:s dummy-drivrutin.
 - LPI-registret importerades med 101 noder, varav 74 har position. Den paginerade exempelfilen lästes in med 50 noder. Skrivning och återläsning av nodcachen verifierades.
 - Tiominutersfilen gav 127 paketrapporter, 26 pakethändelser och 83 positionerbara länkar. Hashvärdena stämde där rapporterna innehöll dem. Originalfilerna i `captures/` har verifierats med SHA-256.

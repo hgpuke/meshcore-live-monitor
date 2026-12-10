@@ -96,6 +96,25 @@ Difference difference(const Frame& baseline, const Frame& current, const lv_area
     return result;
 }
 
+void check_linear_fade(const Frame& baseline, const Frame& full, const Frame& current,
+                       const lv_area_t& region, int seconds, const std::string& name) {
+    const double opacity = (180 - seconds) / 180.0;
+    int max_error = 0;
+    for (int y = region.y1; y <= region.y2; ++y) {
+        for (int x = region.x1; x <= region.x2; ++x) {
+            const auto i = y * width + x;
+            const auto background = rgb(baseline[i]), stroke = rgb(full[i]), actual = rgb(current[i]);
+            for (size_t channel = 0; channel < actual.size(); ++channel) {
+                const auto expected = std::lround(background[channel] + opacity * (stroke[channel] - background[channel]));
+                max_error = std::max(max_error, int(std::abs(actual[channel] - expected)));
+            }
+        }
+    }
+    // Allow rounding when a partially transparent layer is blended into RGB565.
+    check(max_error <= 12, name + " non-linear pixel blend at " + std::to_string(seconds) +
+          "s, maximum error=" + std::to_string(max_error));
+}
+
 lv_area_t trace_area(Viewport& view, const Link& link) {
     const auto a = view.screen(web_mercator(*link.from->location));
     const auto b = view.screen(web_mercator(*link.to->location));
@@ -152,12 +171,24 @@ void verify_trace(Display& display, const MapData& map, const std::filesystem::p
     check(traffic.stats().links == 1 && received.from && received.to, name + " must deliver exactly one link");
     Viewport view;
     auto region = trace_area(view, received);
+    // Capture the same trace at full opacity without the separate packet animation.
+    scene.clear();
+    Link reference = received;
+    reference.change = Change::Updated;
+    scene.on_link(reference, now);
+    const Frame full = display.render(scene, now, traffic.stats());
+    check(difference(baseline, full, region).high_contrast >= 12, name + " opaque trace was hidden");
+    save(output, name + "-0s", full);
+
+    scene.clear();
+    traffic.reset();
+    traffic.ingest(msg.topic, msg.payload, msg.time_ms);
     int prior = 0;
     // Feed the individual report unchanged and advance only the presentation clock.
-    for (const auto age : {0, 10, 30, 60, 120, 179, 180}) {
+    for (const auto age : {0, 10, 30, 60, 90, 120, 175, 180}) {
         now = first_activity + age * 1000;
         const auto& frame = display.render(scene, now, traffic.stats());
-        if (age != 179) save(output, name + "-" + std::to_string(age) + "s", frame);
+        if (age != 0 && age != 175) save(output, name + "-" + std::to_string(age) + "s", frame);
         const auto diff = difference(baseline, frame, region);
         std::cout << name << ' ' << age << "s changed=" << diff.changed
                   << " contrast=" << diff.high_contrast << " energy=" << diff.energy << '\n';
@@ -165,17 +196,29 @@ void verify_trace(Display& display, const MapData& map, const std::filesystem::p
             check(diff.changed == 0, name + " trace remained at expiry");
             continue;
         }
-        if (age == 179) {
+        if (age > 0) check_linear_fade(baseline, full, frame, region, age, name);
+        if (age == 175) {
             check(diff.changed > 0 && diff.energy < prior, name + " trace expired early or did not fade");
             continue;
         }
-        check(diff.high_contrast >= 12, name + " trace has too few contrasting pixels at " + std::to_string(age) + "s");
+        check(diff.changed >= 12, name + " trace has too few visible pixels at " + std::to_string(age) + "s");
         if (age > 0) {
             if (prior) check(diff.energy < prior, name + " trace did not fade");
             prior = diff.energy;
         }
         if (age == 10) check(scene.trail_count() == 0, name + " packet animation still active at 10s");
     }
+
+    scene.on_link(received, ++now);
+    now += 90'000;
+    Link refreshed = received;
+    ++refreshed.event;
+    refreshed.type = received.type == 4 ? 5 : 4;
+    scene.on_link(refreshed, now);
+    const auto& after_refresh = display.render(scene, now + 4'000, traffic.stats());
+    check_linear_fade(baseline, full, after_refresh, region, 4, name + " after refresh");
+    now += 4'000;
+    scene.clear();
 
     const auto anchor = view.screen(web_mercator(*received.from->location));
     scene.zoom(2.0, anchor);
