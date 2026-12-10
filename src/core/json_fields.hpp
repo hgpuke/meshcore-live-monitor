@@ -1,6 +1,8 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <cstdlib>
+#include <limits>
 #include <string>
 
 namespace meshmon {

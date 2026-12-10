@@ -27,8 +27,8 @@ target_include_directories(meshcore-monitor SYSTEM PRIVATE "${MESHMON_JSON_INCLU
 set_target_properties(meshcore-monitor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 if(BUILD_TESTING)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME map_build COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/make_map.py"
+    find_program(MESHMON_PYTHON NAMES python3 HINTS /usr/bin /usr/local/bin REQUIRED)
+    add_test(NAME map_build COMMAND "${MESHMON_PYTHON}" "${PROJECT_SOURCE_DIR}/tools/make_map.py"
         --output "${PROJECT_BINARY_DIR}/lpi-test.lpm")
     set_tests_properties(map_build PROPERTIES FIXTURES_SETUP lpi_map)
     add_test(NAME capture_replay COMMAND meshcore-monitor --speed 0 --no-cache --run-for 3

@@ -15,6 +15,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
+#include <unistd.h>
 
 namespace {
 using namespace meshmon;
@@ -184,7 +186,7 @@ bool import_file(Registry& registry, const std::string& path) {
 
 bool save_registry(const Registry& registry, const std::string& path) {
     if (path.empty() || registry.nodes().empty()) return true;
-    const auto temporary = path + ".tmp";
+    const auto temporary = path + ".tmp." + std::to_string(getpid());
     std::error_code error;
     const auto directory = std::filesystem::path(path).parent_path();
     if (!directory.empty()) std::filesystem::create_directories(directory, error);
@@ -193,10 +195,15 @@ bool save_registry(const Registry& registry, const std::string& path) {
         std::ofstream stream(temporary);
         registry.write(stream);
         stream.close();
-        if (!stream) return false;
+        if (!stream) {
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
     }
     std::filesystem::rename(temporary, path, error);
-    return !error;
+    if (!error) return true;
+    std::filesystem::remove(temporary, error);
+    return false;
 }
 
 void summary(const Registry& registry, const TrafficStats& stats, size_t trails, uint64_t dropped) {
