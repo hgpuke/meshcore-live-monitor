@@ -23,7 +23,7 @@ struct Palette {
     uint32_t node_outline, relay, node, selected;
     uint32_t link_outline, planned;
     uint32_t live_badge, replay_badge, connecting, subscribed, error;
-    struct { uint32_t advert, group, route, direct, other; } packet;
+    uint32_t packet;
 };
 
 constexpr Palette light_palette{
@@ -32,7 +32,7 @@ constexpr Palette light_palette{
     0x263e49, 0x70b69d, 0x9bbdd3, 0x14735f, // Nodes
     0xf1f7f5, 0x4d6079, // Links
     0xc6e8d9, 0xd4e5f3, 0x855309, 0x146248, 0x9e3430, // Status
-    {0xa24d13, 0x5449a7, 0x00795e, 0xac3d69, 0x116c9e},
+    0xe65c00,
 };
 
 constexpr Palette dark_palette{
@@ -41,7 +41,7 @@ constexpr Palette dark_palette{
     0x0a1219, 0xb9eddd, 0x9eb5c5, 0x406d63,
     0x0a1219, 0xafc2d7,
     0x1d4e41, 0x314d67, 0xffd385, 0x94f0c4, 0xffb4a9,
-    {0xffc575, 0xa2a3ff, 0x66eac6, 0xeb9ab4, 0x74caf4},
+    0xff9500,
 };
 
 int px(double value) { return static_cast<int>(std::lround(value)); }
@@ -225,14 +225,8 @@ void count_label(char* buffer, size_t size, uint64_t count, const char* label) {
     std::snprintf(buffer, size, "%llu%s %s", static_cast<unsigned long long>(count), units[unit], label);
 }
 
-uint32_t packet_color(const Palette& palette, uint8_t type) {
-    switch (type) {
-    case 4: return palette.packet.advert;
-    case 5: case 6: return palette.packet.group;
-    case 0: case 1: case 8: return palette.packet.route;
-    case 2: return palette.packet.direct;
-    default: return palette.packet.other;
-    }
+uint32_t packet_color(const Palette& palette) {
+    return palette.packet;
 }
 
 lv_obj_t* panel_object(int y, int height) {
@@ -446,7 +440,7 @@ void Scene::draw_map(lv_layer_t* layer) {
                                                        trace_lifetime_ms);
             if (opacity <= LV_OPA_MIN) continue;
             traces_visible_ += draw_trace(layer, view_.screen(trace.from), view_.screen(trace.to),
-                                          packet_color(theme, trace.link.type), theme.link_outline,
+                                          packet_color(theme), theme.link_outline,
                                           opacity, kind == Evidence::Verified);
         }
     }
@@ -467,7 +461,7 @@ void Scene::draw_map(lv_layer_t* layer) {
                 continue;
             }
 
-            const auto color = packet_color(theme, trail.link.type);
+            const auto color = packet_color(theme);
             const bool verified = kind == Evidence::Verified;
             const int intensity = verified ? 252 : 220;
             const auto opacity = static_cast<uint8_t>(std::clamp(intensity * (line_lifetime - int(age)) /
