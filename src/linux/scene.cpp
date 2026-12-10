@@ -9,11 +9,38 @@ namespace meshmon {
 namespace {
 constexpr int W = Viewport::width;
 constexpr int H = Viewport::height;
-constexpr uint32_t water = 0x0c1c2b, land = 0x253437;
-constexpr uint32_t panel = 0x101b25, border = 0x52636c;
-constexpr uint32_t white = 0xf6f9fa, label = 0xd7e3e7, quiet = 0xa2b4be, ink = 0x0a1219;
 constexpr int line_lifetime = 2700, plan_lifetime = 2100, flight_time = 610;
 constexpr size_t max_trails = 128;
+constexpr int64_t trace_lifetime_ms = 180'000;
+constexpr int64_t trace_redraw_ms = 1000;
+constexpr size_t max_traces = 256;
+
+struct Palette {
+    uint32_t land, water, minor_road, major_road;
+    uint32_t panel, border, foreground, label, muted, halo;
+    uint32_t node_outline, relay, node, selected;
+    uint32_t link_outline, planned;
+    uint32_t live_badge, replay_badge, connecting, subscribed, error;
+    struct { uint32_t advert, group, route, direct, other; } packet;
+};
+
+constexpr Palette light_palette{
+    0xe4e9e2, 0x9fc9e7, 0xc3cec6, 0xa9b8ad, // Map
+    0xf4f7f8, 0x9babb0, 0x192c35, 0x30464b, 0x506973, 0xf1f6f5, // Text and panels
+    0x263e49, 0x70b69d, 0x9bbdd3, 0x14735f, // Nodes
+    0xf1f7f5, 0x4d6079, // Links
+    0xc6e8d9, 0xd4e5f3, 0x855309, 0x146248, 0x9e3430, // Status
+    {0xa24d13, 0x5449a7, 0x00795e, 0xac3d69, 0x116c9e},
+};
+
+constexpr Palette dark_palette{
+    0x253437, 0x0c1c2b, 0x344347, 0x485857,
+    0x101b25, 0x52636c, 0xf6f9fa, 0xd7e3e7, 0xa2b4be, 0x0a1219,
+    0x0a1219, 0xb9eddd, 0x9eb5c5, 0x406d63,
+    0x0a1219, 0xafc2d7,
+    0x1d4e41, 0x314d67, 0xffd385, 0x94f0c4, 0xffb4a9,
+    {0xffc575, 0xa2a3ff, 0x66eac6, 0xeb9ab4, 0x74caf4},
+};
 
 int px(double value) { return static_cast<int>(std::lround(value)); }
 
@@ -54,8 +81,20 @@ void line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width = 1,
     if (!visible(std::array{a, b}) || opa < 3 || (a.x == b.x && a.y == b.y)) return;
     if (dash > 0) {
         const double length = std::hypot(b.x - a.x, b.y - a.y);
-        if (length > 1200) return;
-        for (double offset = 0; offset < length; offset += dash + 5) {
+        double first = 0, last = 1;
+        const auto clip_axis = [&](double start, double end, int extent) {
+            if (start == end) return start >= -width && start <= extent + width;
+            const double enter = (-width - start) / (end - start);
+            const double exit = (extent + width - start) / (end - start);
+            const auto [low, high] = std::minmax(enter, exit);
+            first = std::max(first, low);
+            last = std::min(last, high);
+            return first < last;
+        };
+        if (!clip_axis(a.x, b.x, W) || !clip_axis(a.y, b.y, H)) return;
+        const int period = dash + 5;
+        for (double offset = std::floor(first * length / period) * period;
+             offset < last * length; offset += period) {
             const auto ease = [&](double distance) {
                 return Point{a.x + (b.x - a.x) * distance / length, a.y + (b.y - a.y) * distance / length};
             };
@@ -88,10 +127,10 @@ void text(lv_layer_t* layer, const lv_font_t* font, int x, int y, int width,
 }
 
 void outlined_text(lv_layer_t* layer, const lv_font_t* font, const lv_area_t& area,
-                   const char* value, uint32_t color) {
+                   const char* value, uint32_t color, uint32_t halo) {
     const int width = lv_area_get_width(&area);
     for (const auto offset : {lv_point_t{-1, 0}, lv_point_t{1, 0}, lv_point_t{0, -1}, lv_point_t{0, 1}}) {
-        text(layer, font, area.x1 + offset.x, area.y1 + offset.y, width, value, ink);
+        text(layer, font, area.x1 + offset.x, area.y1 + offset.y, width, value, halo);
     }
     text(layer, font, area.x1, area.y1, width, value, color);
 }
@@ -113,13 +152,13 @@ void count_label(char* buffer, size_t size, uint64_t count, const char* label) {
     std::snprintf(buffer, size, "%llu%s %s", static_cast<unsigned long long>(count), units[unit], label);
 }
 
-uint32_t packet_color(uint8_t type) {
+uint32_t packet_color(const Palette& palette, uint8_t type) {
     switch (type) {
-    case 4: return 0xffc575;
-    case 5: case 6: return 0xa2a3ff;
-    case 0: case 1: case 8: return 0x66eac6;
-    case 2: return 0xeb9ab4;
-    default: return 0x74caf4;
+    case 4: return palette.packet.advert;
+    case 5: case 6: return palette.packet.group;
+    case 0: case 1: case 8: return palette.packet.route;
+    case 2: return palette.packet.direct;
+    default: return palette.packet.other;
     }
 }
 
@@ -165,6 +204,7 @@ void Scene::reset() {
 }
 void Scene::clear() {
     paths_.clear();
+    traces_.clear();
     selected_ = nullptr;
     lv_obj_invalidate(map_object_);
 }
@@ -175,6 +215,12 @@ void Scene::pan(double x, double y) {
 void Scene::zoom(double factor, Point anchor) {
     view_.zoom(factor, anchor);
     lv_obj_invalidate(map_object_);
+}
+
+void Scene::toggle_theme() {
+    dark_theme_ = !dark_theme_;
+    lv_obj_invalidate(map_object_);
+    lv_obj_invalidate(status_object_);
 }
 
 void Scene::select(Point cursor) {
@@ -193,14 +239,15 @@ void Scene::select(Point cursor) {
 }
 
 void Scene::on_link(const Link& link, int64_t now_ms) {
+    update_trace(link, now_ms);
     const auto active = std::find_if(paths_.begin(), paths_.end(), [&](const Trail& item) {
         return item.link.event == link.event && item.link.from == link.from && item.link.to == link.to;
     });
     if (link.change == Change::Removed) {
         if (active != paths_.end()) {
             paths_.erase(active);
-            lv_obj_invalidate(map_object_);
         }
+        lv_obj_invalidate(map_object_);
         return;
     }
     if (active != paths_.end() && link.change == Change::Updated) {
@@ -214,14 +261,43 @@ void Scene::on_link(const Link& link, int64_t now_ms) {
     lv_obj_invalidate(map_object_);
 }
 
+void Scene::update_trace(const Link& link, int64_t now_ms) {
+    const auto trace = std::find_if(traces_.begin(), traces_.end(), [&](const Trace& item) {
+        return (item.link.from == link.from && item.link.to == link.to) ||
+               (item.link.from == link.to && item.link.to == link.from);
+    });
+    const bool same_observation = trace != traces_.end() && trace->link.event == link.event &&
+                                  trace->link.from == link.from && trace->link.to == link.to;
+    if (link.change == Change::Removed || link.evidence == Evidence::Remaining) {
+        if (same_observation) traces_.erase(trace);
+        return;
+    }
+    if (link.change == Change::Updated && trace != traces_.end()) {
+        // A revised claim changes the style of its own trace without renewing the fade.
+        if (same_observation) trace->link.evidence = link.evidence;
+        return;
+    }
+    if (!link.from->location || !link.to->location) return;
+    if (trace != traces_.end()) traces_.erase(trace);
+    if (traces_.size() == max_traces) traces_.pop_front();
+    traces_.push_back({link, web_mercator(*link.from->location), web_mercator(*link.to->location), now_ms});
+}
+
 void Scene::frame(int64_t now_ms, SourceState state, bool live, const TrafficStats& stats) {
+    const bool fading = !traces_.empty() && now_ms / trace_redraw_ms != time_ms_ / trace_redraw_ms;
     time_ms_ = now_ms;
     const bool animated = !paths_.empty();
     paths_.erase(std::remove_if(paths_.begin(), paths_.end(), [&](const Trail& trail) {
         const auto duration = trail.link.evidence == Evidence::Remaining ? plan_lifetime : line_lifetime;
         return time_ms_ - trail.start_ms >= duration;
     }), paths_.end());
-    if (animated || revision_ != registry_.revision()) lv_obj_invalidate(map_object_);
+    const auto old_count = traces_.size();
+    while (!traces_.empty() && now_ms - traces_.front().last_activity_ms >= trace_lifetime_ms) {
+        traces_.pop_front();
+    }
+    if (animated || fading || old_count != traces_.size() || revision_ != registry_.revision()) {
+        lv_obj_invalidate(map_object_);
+    }
     revision_ = registry_.revision();
     if (state_ != state || live_ != live || stats_.reports != stats.reports || stats_.events != stats.events) {
         state_ = state;
@@ -236,11 +312,12 @@ Point Scene::point(MapPoint p) const {
 }
 
 void Scene::draw_map(lv_layer_t* layer) const {
+    const auto& theme = dark_theme_ ? dark_palette : light_palette;
     const auto* detail = detail_font_ ? detail_font_ : LV_FONT_DEFAULT;
     const auto* place_text = place_font_ ? place_font_ : LV_FONT_DEFAULT;
     const auto* main = main_font_ ? main_font_ : LV_FONT_DEFAULT;
-    rect(layer, 0, 0, W, H, water);
-    constexpr uint32_t fills[] = {land, water, land};
+    rect(layer, 0, 0, W, H, theme.water);
+    const uint32_t fills[] = {theme.land, theme.water, theme.land};
     for (size_t level = 0; level < map_.fill.size(); ++level) {
         for (const auto& shape : map_.fill[level]) {
             std::array pts{point(shape[0]), point(shape[1]), point(shape[2])};
@@ -262,9 +339,22 @@ void Scene::draw_map(lv_layer_t* layer) const {
 
     const bool zoomed = view_.scale() >= 0.1;
     if (zoomed) {
-        for (const auto& road : map_.roads[0]) line(layer, point(road[0]), point(road[1]), 0x344347);
+        for (const auto& road : map_.roads[0]) line(layer, point(road[0]), point(road[1]), theme.minor_road);
     }
-    for (const auto& road : map_.roads[1]) line(layer, point(road[0]), point(road[1]), 0x485857);
+    for (const auto& road : map_.roads[1]) line(layer, point(road[0]), point(road[1]), theme.major_road);
+
+    for (const auto kind : {Evidence::Inferred, Evidence::Verified}) {
+        const bool verified = kind == Evidence::Verified;
+        const int intensity = verified ? 180 : 155;
+        for (const auto& trace : traces_) {
+            if (trace.link.evidence != kind) continue;
+            const auto age = time_ms_ - trace.last_activity_ms;
+            const auto remaining = std::clamp(trace_lifetime_ms - age, int64_t{0}, trace_lifetime_ms);
+            const auto opacity = static_cast<uint8_t>(intensity * remaining / trace_lifetime_ms);
+            line(layer, view_.screen(trace.from), view_.screen(trace.to), packet_color(theme, trace.link.type),
+                 2, opacity, verified ? 0 : 9);
+        }
+    }
 
     struct Pulse { Point position; uint32_t color; };
     std::array<Pulse, max_trails> pulses{};
@@ -278,17 +368,17 @@ void Scene::draw_map(lv_layer_t* layer) const {
             const auto p2 = view_.screen(web_mercator(*trail.link.to->location));
             if (kind == Evidence::Remaining) {
                 const auto opacity = std::clamp(124 - int(age) * 124 / plan_lifetime, 0, 124);
-                line(layer, p1, p2, 0xafc2d7, 1, static_cast<uint8_t>(opacity), 3);
+                line(layer, p1, p2, theme.planned, 1, static_cast<uint8_t>(opacity), 3);
                 continue;
             }
 
-            const auto color = packet_color(trail.link.type);
+            const auto color = packet_color(theme, trail.link.type);
             const bool verified = kind == Evidence::Verified;
             const int intensity = verified ? 252 : 220;
             const auto opacity = static_cast<uint8_t>(std::clamp(intensity * (line_lifetime - int(age)) /
                                 (line_lifetime - flight_time), 0, intensity));
             const int dash = verified ? 0 : 9;
-            line(layer, p1, p2, ink, verified ? 5 : 4, opacity, dash);
+            line(layer, p1, p2, theme.link_outline, verified ? 5 : 4, opacity, dash);
             line(layer, p1, p2, color, verified ? 3 : 2, opacity, dash);
             if (age <= flight_time) {
                 const double move = double(age) / flight_time;
@@ -305,14 +395,14 @@ void Scene::draw_map(lv_layer_t* layer) const {
         if (!visible(p, 5)) continue;
         const bool relay = node.role == Role::Repeater || node.role == Role::Room;
         const int radius = relay ? 4 : 3;
-        dot(layer, p, radius, ink);
-        dot(layer, p, radius - 1, relay ? 0xb9eddd : 0x9eb5c5);
-        if (relay) dot(layer, p, 1, ink);
+        dot(layer, p, radius, theme.node_outline);
+        dot(layer, p, radius - 1, relay ? theme.relay : theme.node);
+        if (relay) dot(layer, p, 1, theme.node_outline);
         markers[marker_count++] = {px(p.x) - radius, px(p.y) - radius, px(p.x) + radius, px(p.y) + radius};
     }
     for (size_t i = 0; i < pulse_count; ++i) {
         const auto& pulse = pulses[i];
-        dot(layer, pulse.position, 6, ink);
+        dot(layer, pulse.position, 6, theme.node_outline);
         dot(layer, pulse.position, 4, pulse.color);
         dot(layer, pulse.position, 2, 0xffffff);
     }
@@ -367,71 +457,73 @@ void Scene::draw_map(lv_layer_t* layer) const {
         const lv_area_t origin{x, y, x, y};
         if (std::none_of(markers.begin(), markers.begin() + marker_count,
                          [&](const auto& marker) { return overlaps(origin, marker, 2); })) {
-            dot(layer, p, 1, quiet);
+            dot(layer, p, 1, theme.muted);
         }
-        outlined_text(layer, font, *best, place.name.c_str(), place.tier == 0 ? white : label);
+        outlined_text(layer, font, *best, place.name.c_str(),
+                      place.tier == 0 ? theme.foreground : theme.label, theme.halo);
     }
 
     rect(layer, controls.x1, controls.y1, lv_area_get_width(&controls), lv_area_get_height(&controls),
-         panel, 255, 5, border);
-    line(layer, {447, 32}, {470, 32}, border);
-    line(layer, {447, 57}, {470, 57}, border);
-    line(layer, {453, 20}, {465, 20}, white, 3);
-    line(layer, {459, 14}, {459, 26}, white, 3);
-    line(layer, {453, 44}, {465, 44}, white, 3);
-    rect(layer, 453, 63, 13, 13, panel, 255, 2, white);
-    dot(layer, {459, 69}, 1, white);
+         theme.panel, 255, 5, theme.border);
+    line(layer, {447, 32}, {470, 32}, theme.border);
+    line(layer, {447, 57}, {470, 57}, theme.border);
+    line(layer, {453, 20}, {465, 20}, theme.foreground, 3);
+    line(layer, {459, 14}, {459, 26}, theme.foreground, 3);
+    line(layer, {453, 44}, {465, 44}, theme.foreground, 3);
+    rect(layer, 453, 63, 13, 13, theme.panel, 255, 2, theme.foreground);
+    dot(layer, {459, 69}, 1, theme.foreground);
 
-    line(layer, {9, 269}, {double(scale_right), 269}, quiet);
-    line(layer, {9, 266}, {9, 270}, quiet);
-    line(layer, {double(scale_right), 266}, {double(scale_right), 270}, quiet);
-    text(layer, detail, 9, 272, 42, "5 km", label);
+    line(layer, {9, 269}, {double(scale_right), 269}, theme.muted);
+    line(layer, {9, 266}, {9, 270}, theme.muted);
+    line(layer, {double(scale_right), 266}, {double(scale_right), 270}, theme.muted);
+    text(layer, detail, 9, 272, 42, "5 km", theme.label);
     text(layer, detail, attribution.x1, 272, lv_area_get_width(&attribution), "Natural Earth",
-         quiet, LV_TEXT_ALIGN_RIGHT);
+         theme.muted, LV_TEXT_ALIGN_RIGHT);
 
     if (selected_ && selected_->location) {
         const auto p = view_.screen(web_mercator(*selected_->location));
-        dot(layer, p, 6, ink);
-        dot(layer, p, 5, white);
-        dot(layer, p, 2, 0x406d63);
+        dot(layer, p, 6, theme.node_outline);
+        dot(layer, p, 5, 0xf6f9fa);
+        dot(layer, p, 2, theme.selected);
         const auto name = selected_->name.empty() ? selected_->key.substr(0, 12) : selected_->name;
         rect(layer, selection.x1, selection.y1, lv_area_get_width(&selection), lv_area_get_height(&selection),
-             panel, 255, 4, border);
+             theme.panel, 255, 4, theme.border);
         text(layer, place_text, selection.x1 + 6, selection.y1 + 4, lv_area_get_width(&selection) - 12,
-             name.c_str(), white, LV_TEXT_ALIGN_CENTER);
+             name.c_str(), theme.foreground, LV_TEXT_ALIGN_CENTER);
     }
 }
 
 void Scene::draw_status(lv_layer_t* layer) const {
+    const auto& theme = dark_theme_ ? dark_palette : light_palette;
     const auto* font = main_font_ ? main_font_ : LV_FONT_DEFAULT;
     const int y = H + (32 - font->line_height) / 2;
-    rect(layer, 0, H, W, 32, panel);
-    rect(layer, 0, H, W, 1, border);
-    rect(layer, 3, H + 3, 71, 26, live_ ? 0x1d4e41 : 0x314d67, 255, 4);
+    rect(layer, 0, H, W, 32, theme.panel);
+    rect(layer, 0, H, W, 1, theme.border);
+    rect(layer, 3, H + 3, 71, 26, live_ ? theme.live_badge : theme.replay_badge, 255, 4);
 
     const auto field = [&](int left, int right, const char* value, uint32_t color) {
         text(layer, font, left, y, right - left, value, color, LV_TEXT_ALIGN_CENTER);
     };
-    field(4, 73, live_ ? "Live" : "Replay", white);
-    for (const int divider : {198, 246, 364}) rect(layer, divider, H + 5, 1, 22, border);
+    field(4, 73, live_ ? "Live" : "Replay", theme.foreground);
+    for (const int divider : {198, 246, 364}) rect(layer, divider, H + 5, 1, 22, theme.border);
 
     const char* status = "MQTT av";
-    uint32_t status_color = label;
+    uint32_t status_color = theme.label;
     switch (state_) {
     case SourceState::Finished: status = "Slut"; break;
-    case SourceState::Connecting: status = "MQTT …"; status_color = 0xffd385; break;
-    case SourceState::Subscribed: status = "MQTT OK"; status_color = 0x94f0c4; break;
-    case SourceState::Disconnected: status = "MQTT nere"; status_color = 0xffb4a9; break;
-    case SourceState::Error: status = live_ ? "MQTT fel" : "Filfel"; status_color = 0xffb4a9; break;
+    case SourceState::Connecting: status = "MQTT …"; status_color = theme.connecting; break;
+    case SourceState::Subscribed: status = "MQTT OK"; status_color = theme.subscribed; break;
+    case SourceState::Disconnected: status = "MQTT nere"; status_color = theme.error; break;
+    case SourceState::Error: status = live_ ? "MQTT fel" : "Filfel"; status_color = theme.error; break;
     default: break;
     }
     field(77, 198, status, status_color);
-    field(199, 246, "LPI", label);
+    field(199, 246, "LPI", theme.label);
 
     char reports[32], events[32];
     count_label(reports, sizeof reports, stats_.reports, "rapp");
     count_label(events, sizeof events, stats_.events, "händ");
-    field(247, 364, reports, white);
-    field(365, W, events, white);
+    field(247, 364, reports, theme.foreground);
+    field(365, W, events, theme.foreground);
 }
 } // namespace meshmon

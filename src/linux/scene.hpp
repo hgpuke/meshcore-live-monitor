@@ -20,6 +20,7 @@ public:
     void pan(double x, double y);
     void zoom(double factor, Point anchor = {240, 144});
     void select(Point screen);
+    void toggle_theme();
     size_t trail_count() const { return paths_.size(); }
 
 private:
@@ -28,6 +29,13 @@ private:
         int64_t start_ms;
     };
 
+    struct Trace {
+        Link link;
+        Point from, to; // Web Mercator coordinates at the time of the observation.
+        int64_t last_activity_ms;
+    };
+
+    void update_trace(const Link& link, int64_t now_ms);
     Point point(MapPoint point) const;
     void draw_map(lv_layer_t* layer) const;
     void draw_status(lv_layer_t* layer) const;
@@ -37,6 +45,7 @@ private:
     const Node* selected_ = nullptr;
     Viewport view_;
     std::deque<Trail> paths_;
+    std::deque<Trace> traces_;
     lv_obj_t* map_object_;
     lv_obj_t* status_object_;
     lv_font_t* detail_font_ = nullptr;
@@ -47,6 +56,7 @@ private:
     TrafficStats stats_{};
     SourceState state_ = SourceState::Off;
     bool live_ = false;
+    bool dark_theme_ = false;
 };
 
 } // namespace meshmon

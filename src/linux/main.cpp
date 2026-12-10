@@ -55,7 +55,7 @@ void help() {
   --ca FIL         Ange CA för brokerns servercertifikat
 
 Klicka på datakällan eller använd L/R för att växla. Dra för att panorera.
-Tryck +/− för att zooma, 0 för att återställa och Esc för att avsluta.
+Tryck T för tema, +/− för zoom, 0 för återställning och Esc för att avsluta.
 )";
 }
 
@@ -284,6 +284,7 @@ int run(const Options& config) {
         if (pressed(SDL_SCANCODE_ESCAPE)) break;
         if (pressed(SDL_SCANCODE_L) && !live) switch_to(true);
         if (pressed(SDL_SCANCODE_R) && (live || source->state() != SourceState::Replay)) switch_to(false);
+        if (pressed(SDL_SCANCODE_T)) scene.toggle_theme();
         if (map_plus) scene.zoom(1.25);
         if (map_minus) scene.zoom(0.8);
         if (pressed(SDL_SCANCODE_0)) scene.reset();

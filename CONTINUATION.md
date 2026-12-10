@@ -2,8 +2,11 @@
 
 Linuxprototypen är byggd. Från projektkatalogen startar `./build/meshcore-monitor --speed 10` Replay och `./build/meshcore-monitor --live` försöker ansluta till Meshat.
 
+Emulatorn startar med ljust tema. **T** växlar mellan ljust och mörkt. Vyn sparar upp till 256 geografiska trafikspår. Ny aktivitet i endera riktningen förnyar samma spår, som tonar ut på 180 sekunder enligt `trace_lifetime_ms` i `src/linux/scene.cpp`. En verifierad länk är heldragen och en härledd länk är streckad.
+
 ## Verifierat
 
+- Replay verifierade kvarvarande trafikspår, gradvis uttoning och temaväxling även vid zoomning och panorering.
 - CTest täcker avkodning, signaturer, prefixkollisioner, Flood, Direct, kartprojektion och full uppspelning i SDL:s dummy-drivrutin.
 - LPI-registret importerades med 101 noder, varav 74 har position. Den paginerade exempelfilen lästes in med 50 noder. Skrivning och återläsning av nodcachen verifierades.
 - Tiominutersfilen gav 127 paketrapporter, 26 pakethändelser och 83 positionerbara länkar. Hashvärdena stämde där rapporterna innehöll dem. Originalfilerna i `captures/` har verifierats med SHA-256.
