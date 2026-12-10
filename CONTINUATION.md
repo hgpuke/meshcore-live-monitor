@@ -20,6 +20,6 @@ Länkar som täcks av sina ändpunkters nodmarkörer visas nu som en heldragen e
 
 Kontrollera läsbarheten på den fysiska displayen. Läsbarhetstestets skärmbilder togs i SDL:s dummy-drivrutin. [README](README.md) innehåller bygg- och startkommandon.
 
-Inför ESP32-portningen behöver flash/RAM-budget och displaydrivrutin kontrolleras. Kärnans kryptofunktioner och Linuxadaptrarna ersätts då av plattformens motsvarigheter. Standardkartan kan byggas om offline från det incheckade utdraget.
+FNK0114S-firmwaren bygger med ESP-IDF 6.1 och delar LPM2-läsare, projektion och kartgeometri med Linux. Nästa steg är att på kortet kontrollera ST7796-bilden, SD-monteringen och de seriella minnesvärdena. Touch, nätverk och trafik tillkommer i senare etapper.
 
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.

@@ -19,7 +19,7 @@ else()
 endif()
 target_link_libraries(lvgl PRIVATE Freetype::Freetype)
 
-add_executable(meshcore-monitor main.cpp sources.cpp scene.cpp)
+add_executable(meshcore-monitor main.cpp sources.cpp scene.cpp ../presentation/base_map.cpp)
 target_link_libraries(meshcore-monitor PRIVATE meshmon_core meshmon_crypto lvgl::lvgl
     Threads::Threads "${SDL2_LIBRARY}" "${MOSQUITTO_LIBRARY}")
 target_compile_options(meshcore-monitor PRIVATE -Wall -Wextra -Wpedantic)
@@ -38,7 +38,7 @@ if(BUILD_TESTING)
         ENVIRONMENT "SDL_VIDEODRIVER=dummy"
         PASS_REGULAR_EXPRESSION "positioned=74 reports=127 events=26 links=[1-9][0-9]+.*rejected=0 hash_mismatches=0 dropped=0"
         TIMEOUT 20)
-    add_executable(trace_replay "${PROJECT_SOURCE_DIR}/tests/trace_replay.cpp" scene.cpp sources.cpp)
+    add_executable(trace_replay "${PROJECT_SOURCE_DIR}/tests/trace_replay.cpp" scene.cpp sources.cpp ../presentation/base_map.cpp)
     target_include_directories(trace_replay SYSTEM PRIVATE "${MESHMON_JSON_INCLUDE}")
     target_link_libraries(trace_replay PRIVATE meshmon_core meshmon_crypto lvgl::lvgl
         Threads::Threads "${MOSQUITTO_LIBRARY}")

@@ -1,0 +1,256 @@
+#include "presentation/base_map.hpp"
+
+#include "driver/gpio.h"
+#include "driver/sdspi_host.h"
+#include "driver/spi_master.h"
+#include "esp_heap_caps.h"
+#include "esp_lcd_io_spi.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_log.h"
+#include "esp_psram.h"
+#include "esp_timer.h"
+#include "esp_vfs_fat.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "src/draw/sw/lv_draw_sw_utils.h"
+
+#include <cmath>
+#include <fstream>
+#include <initializer_list>
+
+namespace {
+constexpr char tag[] = "meshmon";
+constexpr char sd_root[] = "/sdcard";
+constexpr char map_path[] = "/sdcard/lpi.lpm";
+constexpr int width = meshmon::Viewport::width, height = 320, draw_rows = 16;
+constexpr size_t draw_bytes = width * draw_rows * sizeof(uint16_t);
+
+// Freenove FNK0114S TFT_eSPI setup and FNK0103 SD example.
+constexpr auto lcd_host = SPI2_HOST, sd_host = SPI3_HOST;
+constexpr auto lcd_cs = GPIO_NUM_15, lcd_dc = GPIO_NUM_2, lcd_bl = GPIO_NUM_27;
+constexpr auto touch_cs = GPIO_NUM_33, sd_cs = GPIO_NUM_5;
+
+esp_lcd_panel_io_handle_t lcd;
+SemaphoreHandle_t transfer_done;
+meshmon::MapData map;
+meshmon::Viewport view;
+
+void memory(const char* stage) {
+    constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const auto psram = esp_psram_is_initialized() ? esp_psram_get_size() : 0;
+    ESP_LOGI(tag, "%s: psram=%zu B, internal_free=%zu B, internal_largest=%zu B", stage, psram,
+             heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
+}
+
+void delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
+
+spi_bus_config_t spi_bus(gpio_num_t mosi, gpio_num_t miso, gpio_num_t clock, int max_bytes = 0) {
+    spi_bus_config_t bus{};
+    bus.mosi_io_num = mosi;
+    bus.miso_io_num = miso;
+    bus.sclk_io_num = clock;
+    bus.quadwp_io_num = -1;
+    bus.quadhd_io_num = -1;
+    bus.data4_io_num = -1;
+    bus.data5_io_num = -1;
+    bus.data6_io_num = -1;
+    bus.data7_io_num = -1;
+    bus.max_transfer_sz = max_bytes;
+    return bus;
+}
+
+bool color_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* context) {
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(context), &woken);
+    return woken == pdTRUE;
+}
+
+void command(uint8_t opcode, std::initializer_list<uint8_t> data = {}) {
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(lcd, opcode, data.begin(), data.size()));
+}
+
+void init_display() {
+    gpio_config_t outputs{};
+    outputs.pin_bit_mask = (1ULL << lcd_bl) | (1ULL << touch_cs);
+    outputs.mode = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&outputs));
+    ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 0));
+    ESP_ERROR_CHECK(gpio_set_level(touch_cs, 1));
+    const auto bus = spi_bus(GPIO_NUM_13, GPIO_NUM_12, GPIO_NUM_14, draw_bytes);
+    ESP_ERROR_CHECK(spi_bus_initialize(lcd_host, &bus, SPI_DMA_CH_AUTO));
+    transfer_done = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(transfer_done ? ESP_OK : ESP_ERR_NO_MEM);
+
+    esp_lcd_panel_io_spi_config_t io{};
+    io.cs_gpio_num = lcd_cs;
+    io.dc_gpio_num = lcd_dc;
+    io.pclk_hz = 40'000'000;
+    io.trans_queue_depth = 1;
+    io.on_color_trans_done = color_done;
+    io.user_ctx = transfer_done;
+    io.lcd_cmd_bits = 8;
+    io.lcd_param_bits = 8;
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(lcd_host, &io, &lcd));
+
+    // ST7796 register sequence used by TFT_eSPI 2.5.43 in the Freenove example.
+    // The board setup has no dedicated LCD reset GPIO.
+    delay_ms(120);
+    command(0x01);
+    delay_ms(120);
+    command(0x11);
+    delay_ms(120);
+    command(0xf0, {0xc3});
+    command(0xf0, {0x96});
+    command(0x36, {0x48});
+    command(0x3a, {0x55}); // RGB565
+    command(0xb4, {0x01});
+    command(0xb6, {0x80, 0x02, 0x3b});
+    command(0xe8, {0x40, 0x8a, 0x00, 0x00, 0x29, 0x19, 0xa5, 0x33});
+    command(0xc1, {0x06});
+    command(0xc2, {0xa7});
+    command(0xc5, {0x18});
+    delay_ms(120);
+    command(0xe0, {0xf0, 0x09, 0x0b, 0x06, 0x04, 0x15, 0x2f, 0x54, 0x42, 0x3c, 0x17, 0x14, 0x18, 0x1b});
+    command(0xe1, {0xe0, 0x09, 0x0b, 0x06, 0x04, 0x03, 0x2b, 0x43, 0x42, 0x3b, 0x16, 0x14, 0x17, 0x1b});
+    delay_ms(120);
+    command(0xf0, {0x3c});
+    command(0xf0, {0x69});
+    delay_ms(120);
+    command(0x29);
+    command(0x36, {0x28}); // TFT_eSPI rotation 1 and BGR panel order.
+}
+
+void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
+    const auto hi = [](int coordinate) { return static_cast<uint8_t>(coordinate >> 8); };
+    const auto lo = [](int coordinate) { return static_cast<uint8_t>(coordinate); };
+    command(0x2a, {hi(area->x1), lo(area->x1), hi(area->x2), lo(area->x2)});
+    command(0x2b, {hi(area->y1), lo(area->y1), hi(area->y2), lo(area->y2)});
+    const auto count = lv_area_get_width(area) * lv_area_get_height(area);
+    lv_draw_sw_rgb565_swap(pixels, count);
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd, 0x2c, pixels, count * sizeof(uint16_t)));
+    ESP_ERROR_CHECK(xSemaphoreTake(transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);
+    lv_display_flush_ready(display);
+}
+
+void init_lvgl() {
+    lv_init();
+    lv_tick_set_cb([]() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); });
+    auto* display = lv_display_create(width, height);
+    auto* buffer = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, draw_bytes,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(display && buffer ? ESP_OK : ESP_ERR_NO_MEM);
+    lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(display, buffer, nullptr, draw_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(display, flush);
+    ESP_LOGI(tag, "LVGL RGB565 draw buffer: %zu B (%d rows)", draw_bytes, draw_rows);
+}
+
+esp_err_t mount_sd() {
+    const auto bus = spi_bus(GPIO_NUM_23, GPIO_NUM_19, GPIO_NUM_18);
+    const auto result = spi_bus_initialize(sd_host, &bus, SPI_DMA_CH_AUTO);
+    if (result != ESP_OK) return result;
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    host.slot = sd_host;
+    host.max_freq_khz = 4'000;
+    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot.host_id = sd_host;
+    slot.gpio_cs = sd_cs;
+    esp_vfs_fat_sdmmc_mount_config_t config{};
+    config.max_files = 1;
+    sdmmc_card_t* card = nullptr;
+    const auto mounted = esp_vfs_fat_sdspi_mount(sd_root, &host, &slot, &config, &card);
+    if (mounted != ESP_OK) spi_bus_free(sd_host);
+    return mounted;
+}
+
+bool load_map() {
+    std::ifstream file(map_path, std::ios::binary);
+    return file && map.load(file);
+}
+
+// The stock LVGL Montserrat font has no Swedish accents.
+std::string screen_name(const std::string& name) {
+    std::string result;
+    for (size_t i = 0; i < name.size(); ++i) {
+        const auto ch = static_cast<uint8_t>(name[i]);
+        if (ch != 0xc3 || i + 1 == name.size()) {
+            result += name[i];
+            continue;
+        }
+        switch (static_cast<uint8_t>(name[++i])) {
+        case 0x84: case 0x85: result += 'A'; break;
+        case 0x96: result += 'O'; break;
+        case 0xa4: case 0xa5: result += 'a'; break;
+        case 0xb6: result += 'o'; break;
+        default: result += '?'; break;
+        }
+    }
+    return result;
+}
+
+void show(const char* status, bool map_ready) {
+    auto* screen = lv_screen_active();
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0xf4f7f8), 0);
+    if (map_ready) {
+        auto* terrain = lv_obj_create(screen);
+        lv_obj_remove_style_all(terrain);
+        lv_obj_set_size(terrain, width, meshmon::Viewport::height);
+        lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
+            meshmon::draw_base_map(lv_event_get_layer(event), map, view, meshmon::light_base_map);
+        }, LV_EVENT_DRAW_MAIN, nullptr);
+
+        for (const auto& place : map.places) {
+            if (place.tier >= 2) continue;
+            const auto p = meshmon::map_screen_point(map, view, place.point);
+            const int x = std::lround(p.x) + 3, y = std::lround(p.y) - 8;
+            const auto name = screen_name(place.name);
+            lv_point_t size{};
+            lv_text_get_size(&size, name.c_str(), LV_FONT_DEFAULT, 0, 0, width, LV_TEXT_FLAG_EXPAND);
+            if (x < 0 || x + size.x >= width || y < 0 || y + size.y >= meshmon::Viewport::height) continue;
+            auto* label = lv_label_create(terrain);
+            lv_label_set_text(label, name.c_str());
+            lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
+            lv_obj_set_pos(label, x, y);
+        }
+    }
+    auto* label = lv_label_create(screen);
+    lv_label_set_text_static(label, status);
+    lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
+    lv_obj_align(label, LV_ALIGN_BOTTOM_LEFT, 8, -8);
+    lv_refr_now(nullptr);
+    ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
+    memory("first frame");
+}
+} // namespace
+
+extern "C" void app_main() {
+    memory("boot");
+    init_display();
+    memory("display");
+    init_lvgl();
+    memory("LVGL");
+
+    const auto sd = mount_sd();
+    if (sd != ESP_OK) {
+        ESP_LOGE(tag, "SD mount failed: %s", esp_err_to_name(sd));
+        memory("SD failed");
+        show("SD mount failed", false);
+    } else {
+        memory("SD mounted");
+        const bool map_ready = load_map();
+        if (map_ready) {
+            ESP_LOGI(tag, "Loaded %s: %u places", map_path, static_cast<unsigned>(map.places.size()));
+        } else {
+            ESP_LOGE(tag, "Could not read LPM2 map %s", map_path);
+        }
+        memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
+        show(map_ready ? "LPI   |   Made with Natural Earth" : "Could not read lpi.lpm", map_ready);
+    }
+
+    while (true) {
+        lv_timer_handler();
+        delay_ms(20);
+    }
+}

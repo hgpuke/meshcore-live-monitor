@@ -1,4 +1,5 @@
 #include "scene.hpp"
+#include "presentation/base_map.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,7 @@ constexpr size_t max_traces = 256;
 constexpr double short_trace_px = 14; // Two node markers with too little exposed line between them.
 
 struct Palette {
-    uint32_t land, water, minor_road, major_road;
+    BaseMapPalette map;
     uint32_t panel, border, foreground, label, muted, halo;
     uint32_t node_outline, relay, node, selected;
     uint32_t link_outline, planned;
@@ -27,7 +28,7 @@ struct Palette {
 };
 
 constexpr Palette light_palette{
-    0xe4e9e2, 0x9fc9e7, 0xc3cec6, 0xa9b8ad, // Map
+    light_base_map,
     0xf4f7f8, 0x9babb0, 0x192c35, 0x30464b, 0x506973, 0xf1f6f5, // Text and panels
     0x263e49, 0x70b69d, 0x9bbdd3, 0x14735f, // Nodes
     0xf1f7f5, 0x4d6079, // Links
@@ -36,7 +37,7 @@ constexpr Palette light_palette{
 };
 
 constexpr Palette dark_palette{
-    0x253437, 0x0c1c2b, 0x344347, 0x485857,
+    dark_base_map,
     0x101b25, 0x52636c, 0xf6f9fa, 0xd7e3e7, 0xa2b4be, 0x0a1219,
     0x0a1219, 0xb9eddd, 0x9eb5c5, 0x406d63,
     0x0a1219, 0xafc2d7,
@@ -48,13 +49,6 @@ int px(double value) { return static_cast<int>(std::lround(value)); }
 
 bool visible(Point a, int margin = 0) {
     return a.x >= -margin && a.x < W + margin && a.y >= -margin && a.y < H + margin;
-}
-
-template <size_t N>
-bool visible(const std::array<Point, N>& group) {
-    const auto outside = [&](auto test) { return std::all_of(group.begin(), group.end(), test); };
-    return !outside([](Point p) { return p.x < -2; }) && !outside([](Point p) { return p.x > W + 2; }) &&
-           !outside([](Point p) { return p.y < -2; }) && !outside([](Point p) { return p.y > H + 2; });
 }
 
 void rect(lv_layer_t* layer, int x, int y, int width, int height, uint32_t color,
@@ -395,7 +389,7 @@ void Scene::log_trace_diagnostics() {
 }
 
 Point Scene::point(MapPoint p) const {
-    return view_.screen({double(map_.west + p.x), double(map_.north + p.y)});
+    return map_screen_point(map_, view_, p);
 }
 
 void Scene::draw_map(lv_layer_t* layer) {
@@ -403,32 +397,8 @@ void Scene::draw_map(lv_layer_t* layer) {
     const auto* detail = detail_font_ ? detail_font_ : LV_FONT_DEFAULT;
     const auto* place_text = place_font_ ? place_font_ : LV_FONT_DEFAULT;
     const auto* main = main_font_ ? main_font_ : LV_FONT_DEFAULT;
-    rect(layer, 0, 0, W, H, theme.water);
-    const uint32_t fills[] = {theme.land, theme.water, theme.land};
-    for (size_t level = 0; level < map_.fill.size(); ++level) {
-        for (const auto& shape : map_.fill[level]) {
-            std::array pts{point(shape[0]), point(shape[1]), point(shape[2])};
-            if (!visible(pts)) continue;
-            lv_draw_triangle_dsc_t dsc;
-            lv_draw_triangle_dsc_init(&dsc);
-            dsc.color = lv_color_hex(fills[level]);
-            for (size_t i = 0; i < pts.size(); ++i) {
-                pts[i] = {double(px(pts[i].x)), double(px(pts[i].y))};
-                dsc.p[i] = {static_cast<float>(pts[i].x), static_cast<float>(pts[i].y)};
-            }
-            lv_draw_triangle(layer, &dsc);
-            // Join neighboring triangles on the same pixel grid as the fill.
-            for (size_t i = 0; i < pts.size(); ++i) {
-                line(layer, pts[i], pts[(i + 1) % pts.size()], fills[level], 3);
-            }
-        }
-    }
-
+    draw_base_map(layer, map_, view_, theme.map);
     const bool zoomed = view_.scale() >= 0.1;
-    if (zoomed) {
-        for (const auto& road : map_.roads[0]) line(layer, point(road[0]), point(road[1]), theme.minor_road);
-    }
-    for (const auto& road : map_.roads[1]) line(layer, point(road[0]), point(road[1]), theme.major_road);
 
     traces_visible_ = 0;
     for (const auto kind : {Evidence::Inferred, Evidence::Verified}) {

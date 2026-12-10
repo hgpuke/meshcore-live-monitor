@@ -31,3 +31,14 @@ Heldragna länkar är verifierade. Streckade länkar är härledda och prickade 
 Live prenumererar på `meshcore/LPI/#` hos `mqtt.meshat.se:8883` och kontrollerar servercertifikatet med systemets CA-lager. Vid första växlingen till Live försöker programmet uppdatera nodregistret över HTTPS. Kör med `--nodes FIL` för ett lokalt register eller `--refresh-nodes` för att uppdatera även i Replay. Senast kända noddata sparas i `data/nodes-lpi.json`. Använd `--no-cache` för en körning som enbart utgår från källregistret.
 
 För körning utan fönstersystem kan du använda `SDL_VIDEODRIVER=dummy` tillsammans med `--run-for SEK` och `--screenshot FIL.ppm`.
+
+## Freenove FNK0114S
+
+Aktivera ESP-IDF 6.1 och kör från projektroten. CMake återanvänder LVGL 9.5.0 i `deps/lvgl/` eller hämtar samma utgåva.
+
+```bash
+IDF_COMPONENT_MANAGER=0 idf.py -C firmware -B "$PWD/build-fnk0114s" build
+IDF_COMPONENT_MANAGER=0 idf.py -C firmware -B "$PWD/build-fnk0114s" -p /dev/ttyUSB0 flash monitor
+```
+
+Byt port vid behov. Sätt i ett FAT-formaterat SD-kort med `lpi.lpm` i roten. Vid 115200 baud visar `meshmon` PSRAM, ledigt internt heap och största lediga interna block i byte efter varje initieringssteg. Avsluta monitorn med **Ctrl+]**. [Freenoves pinout](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/Preface.html#gpio-pinout-table) och [kortets TFT_eSPI-konfiguration](https://github.com/Freenove/Freenove_ESP32_Display/tree/main/Libraries/FNK0114S_4.0inch_ST7796) ligger till grund för SPI-anslutningarna.
