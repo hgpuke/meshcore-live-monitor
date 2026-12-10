@@ -38,4 +38,11 @@ if(BUILD_TESTING)
         ENVIRONMENT "SDL_VIDEODRIVER=dummy"
         PASS_REGULAR_EXPRESSION "positioned=74 reports=127 events=26 links=[1-9][0-9]+.*rejected=0 hash_mismatches=0 dropped=0"
         TIMEOUT 20)
+    add_executable(trace_replay "${PROJECT_SOURCE_DIR}/tests/trace_replay.cpp" scene.cpp sources.cpp)
+    target_include_directories(trace_replay SYSTEM PRIVATE "${MESHMON_JSON_INCLUDE}")
+    target_link_libraries(trace_replay PRIVATE meshmon_core meshmon_crypto lvgl::lvgl
+        Threads::Threads "${MOSQUITTO_LIBRARY}")
+    add_test(NAME trace_replay COMMAND trace_replay "${PROJECT_BINARY_DIR}/lpi-test.lpm"
+        "${PROJECT_SOURCE_DIR}/captures/lpi-10min.jsonl" "${PROJECT_SOURCE_DIR}/captures/meshat-corescope-lpi.json")
+    set_tests_properties(trace_replay PROPERTIES FIXTURES_REQUIRED lpi_map TIMEOUT 20)
 endif()

@@ -335,6 +335,7 @@ int run(const Options& config) {
         scene.frame(now_ms, state, live, traffic.stats());
         lv_timer_handler();
         display.present();
+        scene.log_trace_diagnostics();
         if (now_ms - last_save >= 60000) {
             cache();
             last_save = now_ms;

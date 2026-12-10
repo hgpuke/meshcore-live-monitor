@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 
 namespace meshmon {
@@ -14,6 +15,7 @@ constexpr size_t max_trails = 128;
 constexpr int64_t trace_lifetime_ms = 180'000;
 constexpr int64_t trace_redraw_ms = 1000;
 constexpr size_t max_traces = 256;
+constexpr double short_trace_px = 14; // Two node markers with too little exposed line between them.
 
 struct Palette {
     uint32_t land, water, minor_road, major_road;
@@ -76,31 +78,36 @@ void dot(lv_layer_t* layer, Point p, int radius, uint32_t color, uint8_t opa = 2
     }
 }
 
-void line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width = 1,
+bool clip_line(Point a, Point b, int margin, double& first, double& last) {
+    const auto clip_axis = [&](double start, double end, int extent) {
+        if (start == end) return start >= -margin && start <= extent + margin;
+        const double enter = (-margin - start) / (end - start);
+        const double exit = (extent + margin - start) / (end - start);
+        const auto [low, high] = std::minmax(enter, exit);
+        first = std::max(first, low);
+        last = std::min(last, high);
+        return first < last;
+    };
+    return clip_axis(a.x, b.x, W) && clip_axis(a.y, b.y, H);
+}
+
+bool line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width = 1,
           uint8_t opa = 255, int dash = 0) {
-    if (!visible(std::array{a, b}) || opa < 3 || (a.x == b.x && a.y == b.y)) return;
+    if (opa < 3 || (a.x == b.x && a.y == b.y)) return false;
+    double first = 0, last = 1;
+    if (!clip_line(a, b, width, first, last)) return false;
     if (dash > 0) {
         const double length = std::hypot(b.x - a.x, b.y - a.y);
-        double first = 0, last = 1;
-        const auto clip_axis = [&](double start, double end, int extent) {
-            if (start == end) return start >= -width && start <= extent + width;
-            const double enter = (-width - start) / (end - start);
-            const double exit = (extent + width - start) / (end - start);
-            const auto [low, high] = std::minmax(enter, exit);
-            first = std::max(first, low);
-            last = std::min(last, high);
-            return first < last;
-        };
-        if (!clip_axis(a.x, b.x, W) || !clip_axis(a.y, b.y, H)) return;
         const int period = dash + 5;
+        bool drawn = false;
         for (double offset = std::floor(first * length / period) * period;
              offset < last * length; offset += period) {
             const auto ease = [&](double distance) {
                 return Point{a.x + (b.x - a.x) * distance / length, a.y + (b.y - a.y) * distance / length};
             };
-            line(layer, ease(offset), ease(std::min(offset + dash, length)), color, width, opa);
+            drawn |= line(layer, ease(offset), ease(std::min(offset + dash, length)), color, width, opa);
         }
-        return;
+        return drawn;
     }
     lv_draw_line_dsc_t dsc;
     lv_draw_line_dsc_init(&dsc);
@@ -111,6 +118,25 @@ void line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width = 1,
     dsc.opa = opa;
     dsc.round_start = dsc.round_end = width > 1;
     lv_draw_line(layer, &dsc);
+    return true;
+}
+
+void trace_ring(lv_layer_t* layer, Point center, int radius, int width, uint32_t color,
+                uint8_t opacity, bool verified) {
+    lv_draw_arc_dsc_t dsc;
+    lv_draw_arc_dsc_init(&dsc);
+    dsc.center = {px(center.x), px(center.y)};
+    dsc.radius = radius;
+    dsc.width = width;
+    dsc.color = lv_color_hex(color);
+    dsc.opa = opacity;
+    const int step = verified ? 360 : 90;
+    const int sweep = verified ? 360 : 52;
+    for (int angle = 0; angle < 360; angle += step) {
+        dsc.start_angle = angle;
+        dsc.end_angle = angle + sweep;
+        lv_draw_arc(layer, &dsc);
+    }
 }
 
 void text(lv_layer_t* layer, const lv_font_t* font, int x, int y, int width,
@@ -173,7 +199,8 @@ lv_obj_t* panel_object(int y, int height) {
 } // namespace
 
 Scene::Scene(const Registry& registry, const MapData& map)
-    : registry_(registry), map_(map), map_object_(panel_object(0, H)), status_object_(panel_object(H, 32)) {
+    : registry_(registry), map_(map), map_object_(panel_object(0, H)), status_object_(panel_object(H, 32)),
+      trace_debug_(std::getenv("MESHMON_TRACE_DEBUG") != nullptr) {
     constexpr auto regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
     constexpr auto bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
     detail_font_ = lv_freetype_font_create(regular, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, 12,
@@ -183,7 +210,7 @@ Scene::Scene(const Registry& registry, const MapData& map)
     main_font_ = lv_freetype_font_create(bold, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, 17,
                                          LV_FREETYPE_FONT_STYLE_NORMAL);
     lv_obj_add_event_cb(map_object_, [](lv_event_t* event) {
-        static_cast<const Scene*>(lv_event_get_user_data(event))->draw_map(lv_event_get_layer(event));
+        static_cast<Scene*>(lv_event_get_user_data(event))->draw_map(lv_event_get_layer(event));
     }, LV_EVENT_DRAW_MAIN, this);
     lv_obj_add_event_cb(status_object_, [](lv_event_t* event) {
         static_cast<const Scene*>(lv_event_get_user_data(event))->draw_status(lv_event_get_layer(event));
@@ -272,6 +299,7 @@ void Scene::update_trace(const Link& link, int64_t now_ms) {
         if (same_observation) traces_.erase(trace);
         return;
     }
+    ++traces_received_;
     if (link.change == Change::Updated && trace != traces_.end()) {
         // A revised claim changes the style of its own trace without renewing the fade.
         if (same_observation) trace->link.evidence = link.evidence;
@@ -279,6 +307,7 @@ void Scene::update_trace(const Link& link, int64_t now_ms) {
     }
     if (!link.from->location || !link.to->location) return;
     if (trace != traces_.end()) traces_.erase(trace);
+    else ++traces_created_;
     if (traces_.size() == max_traces) traces_.pop_front();
     traces_.push_back({link, web_mercator(*link.from->location), web_mercator(*link.to->location), now_ms});
 }
@@ -294,6 +323,7 @@ void Scene::frame(int64_t now_ms, SourceState state, bool live, const TrafficSta
     const auto old_count = traces_.size();
     while (!traces_.empty() && now_ms - traces_.front().last_activity_ms >= trace_lifetime_ms) {
         traces_.pop_front();
+        ++traces_expired_;
     }
     if (animated || fading || old_count != traces_.size() || revision_ != registry_.revision()) {
         lv_obj_invalidate(map_object_);
@@ -307,11 +337,22 @@ void Scene::frame(int64_t now_ms, SourceState state, bool live, const TrafficSta
     }
 }
 
+void Scene::log_trace_diagnostics() {
+    if (!trace_debug_) return;
+    const std::array<uint64_t, 6> counts{stats_.events, traces_received_, traces_created_, traces_.size(),
+                                         traces_visible_, traces_expired_};
+    if (counts == trace_log_) return;
+    trace_log_ = counts;
+    std::fprintf(stderr, "trace-debug t_ms=%lld events=%llu received=%zu created=%zu active=%zu visible=%zu expired=%zu\n",
+                 static_cast<long long>(time_ms_), static_cast<unsigned long long>(stats_.events),
+                 traces_received_, traces_created_, traces_.size(), traces_visible_, traces_expired_);
+}
+
 Point Scene::point(MapPoint p) const {
     return view_.screen({double(map_.west + p.x), double(map_.north + p.y)});
 }
 
-void Scene::draw_map(lv_layer_t* layer) const {
+void Scene::draw_map(lv_layer_t* layer) {
     const auto& theme = dark_theme_ ? dark_palette : light_palette;
     const auto* detail = detail_font_ ? detail_font_ : LV_FONT_DEFAULT;
     const auto* place_text = place_font_ ? place_font_ : LV_FONT_DEFAULT;
@@ -343,16 +384,34 @@ void Scene::draw_map(lv_layer_t* layer) const {
     }
     for (const auto& road : map_.roads[1]) line(layer, point(road[0]), point(road[1]), theme.major_road);
 
+    traces_visible_ = 0;
     for (const auto kind : {Evidence::Inferred, Evidence::Verified}) {
         const bool verified = kind == Evidence::Verified;
-        const int intensity = verified ? 180 : 155;
+        const int intensity = verified ? 246 : 220;
+        const int width = verified ? 4 : 3;
         for (const auto& trace : traces_) {
             if (trace.link.evidence != kind) continue;
             const auto age = time_ms_ - trace.last_activity_ms;
             const auto remaining = std::clamp(trace_lifetime_ms - age, int64_t{0}, trace_lifetime_ms);
-            const auto opacity = static_cast<uint8_t>(intensity * remaining / trace_lifetime_ms);
-            line(layer, view_.screen(trace.from), view_.screen(trace.to), packet_color(theme, trace.link.type),
-                 2, opacity, verified ? 0 : 9);
+            const auto opacity = static_cast<uint8_t>(px(intensity * std::sqrt(double(remaining) / trace_lifetime_ms)));
+            if (opacity < 3) continue;
+            const auto from = view_.screen(trace.from);
+            const auto to = view_.screen(trace.to);
+            const auto length = std::hypot(to.x - from.x, to.y - from.y);
+            const auto color = packet_color(theme, trace.link.type);
+            if (length <= short_trace_px) {
+                const Point center{(from.x + to.x) / 2, (from.y + to.y) / 2};
+                const int radius = 8 + int(std::ceil(length / 2));
+                if (!visible(center, radius + 1)) continue;
+                // Place the short-hop mark outside both endpoint markers at this zoom.
+                trace_ring(layer, center, radius + 1, width + 2, theme.link_outline, opacity, verified);
+                trace_ring(layer, center, radius, width - 1, color, opacity, verified);
+                ++traces_visible_;
+            } else {
+                const int dash = verified ? 0 : 9;
+                line(layer, from, to, theme.link_outline, width + 2, opacity * 3 / 4, dash);
+                traces_visible_ += line(layer, from, to, color, width, opacity, dash);
+            }
         }
     }
 
