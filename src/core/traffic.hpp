@@ -1,0 +1,84 @@
+#pragma once
+
+#include "packet.hpp"
+
+#include <deque>
+#include <functional>
+#include <map>
+
+namespace meshmon {
+
+enum class Evidence : uint8_t { Remaining, Inferred, Verified };
+enum class Change : uint8_t { Added, Updated, Removed };
+
+struct Link {
+    uint64_t event;
+    const Node* from;
+    const Node* to;
+    uint8_t type;
+    Evidence evidence;
+    uint8_t order;
+    Change change;
+};
+
+struct TrafficStats {
+    uint64_t reports = 0;
+    uint64_t rejected = 0;
+    uint64_t hash_mismatches = 0;
+    uint64_t events = 0;
+    uint64_t links = 0;
+    uint64_t ambiguous_events = 0;
+};
+
+class Traffic {
+public:
+    using Listener = std::function<void(const Link&)>;
+    static constexpr int64_t event_window_ms = 20000;
+    static constexpr size_t event_limit = 24;
+    static constexpr size_t observation_limit = 16;
+    static constexpr size_t link_limit = 112;
+
+    Traffic(Registry& registry, Listener listener);
+    void ingest(std::string_view topic, std::string_view payload, int64_t time_ms);
+    void observe(Observation report, int64_t time_ms);
+    void reset();
+    const TrafficStats& stats() const { return stats_; }
+
+private:
+    struct Frame {
+        std::vector<std::string> hops;
+        uint8_t width;
+        Direction direction;
+        const Node* observer;
+    };
+    using Pair = std::pair<const Node*, const Node*>;
+    struct PairOrder {
+        bool operator()(const Pair& a, const Pair& b) const;
+    };
+    struct Claim {
+        Evidence evidence;
+        uint8_t order;
+    };
+    using Claims = std::map<Pair, Claim, PairOrder>;
+
+    struct Event {
+        uint64_t id;
+        int64_t start_ms;
+        Packet packet;
+        std::vector<Frame> frames;
+        Claims current, delivered;
+        bool ambiguity_counted = false;
+    };
+
+    void expire(int64_t time_ms);
+    void refresh(Event& event);
+    void refresh_on_registry_change();
+    Registry& registry_;
+    Listener listener_;
+    std::deque<Event> events_;
+    TrafficStats stats_;
+    int64_t time_ms_ = 0;
+    uint64_t registry_revision_ = 0;
+};
+
+} // namespace meshmon
