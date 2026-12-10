@@ -1,0 +1,31 @@
+# MeshCore Live Monitor
+
+En Linuxprototyp för en fristående MeshCore-display. LVGL ritar Östergötland i 480 × 320 pixlar med nodpositioner, observerade länkar och animerade paket. Programmet startar med en lokal inspelning och kan växla till Meshats MQTT-flöde för region LPI.
+
+## Bygg på Debian eller Ubuntu
+
+```bash
+sudo apt install build-essential cmake python3 libssl-dev libfreetype-dev \
+  libsdl2-dev libmosquitto-dev ca-certificates curl fonts-dejavu-core
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+python3 tools/make_map.py
+ctest --test-dir build --output-on-failure
+```
+
+CMake hämtar LVGL 9.5.0 och nlohmann/json 3.11.2 vid första nätanslutna bygget. JSON-headern kontrolleras med SHA-256. För ett offlinebygge kan samma utgåvor placeras i `deps/lvgl/` och `deps/json_include/nlohmann/json.hpp`. Beroendecachen i den här arbetskopian ligger redan i projektet. SDL 2 och libmosquitto 2 fungerar även med Debians körbibliotek `libsdl2-2.0-0` och `libmosquitto1`. Kartgeneratorn använder den medföljande regionala GeoJSON-filen och kan köras offline.
+
+## Starta emulatorn
+
+Kör från projektkatalogen med originalfilerna i `captures/`.
+
+```bash
+./build/meshcore-monitor --speed 10
+./build/meshcore-monitor --live
+```
+
+Standardhastigheten för Replay är 1×. Använd `--loop` för kontinuerlig uppspelning eller `--replay FIL` för en annan inspelning. Klicka på datakällan längst ned eller tryck **L** eller **R** för att växla. Dra kartan eller använd piltangenterna för panorering. **+**, **−** och **0** zoomar och återställer kartan. Klicka på en nod för att visa dess namn.
+
+Live prenumererar på `meshcore/LPI/#` hos `mqtt.meshat.se:8883` och kontrollerar servercertifikatet med systemets CA-lager. Vid första växlingen till Live försöker programmet uppdatera nodregistret över HTTPS. Kör med `--nodes FIL` för ett lokalt register eller `--refresh-nodes` för att uppdatera även i Replay. Senast kända noddata sparas i `data/nodes-lpi.json`. Använd `--no-cache` för en körning som enbart utgår från källregistret.
+
+För körning utan fönstersystem kan du använda `SDL_VIDEODRIVER=dummy` tillsammans med `--run-for SEK` och `--screenshot FIL.ppm`.
