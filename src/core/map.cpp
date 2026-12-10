@@ -23,24 +23,22 @@ uint32_t read_le(std::istream& stream, size_t count) {
 bool MapData::load(std::istream& stream) {
     char magic[4]{};
     stream.read(magic, sizeof magic);
-    if (!stream || std::string_view(magic, sizeof magic) != "LPM1") return false;
+    if (!stream || std::string_view(magic, sizeof magic) != "LPM2") return false;
     MapData next;
     next.west = read_le(stream, 4);
     next.north = read_le(stream, 4);
     next.width = read_le(stream, 2);
     next.height = read_le(stream, 2);
-    std::array<size_t, 4> shape_counts{};
+    std::array<size_t, 5> shape_counts{};
     size_t total = 0;
     for (auto& count : shape_counts) {
         count = read_le(stream, 2);
         total += count;
     }
     const auto place_count = read_le(stream, 2);
-    const auto flags = read_le(stream, 2);
     if (!stream || !next.width || !next.height || next.west > world_size ||
         next.north > world_size || next.west + next.width > world_size ||
-        next.north + next.height > world_size || total > 30000 || place_count > 200 || flags > 1) return false;
-    next.osm = flags == 1;
+        next.north + next.height > world_size || total > 30000 || place_count > 200) return false;
     const auto point = [&](MapPoint& location) {
         location.x = read_le(stream, 2);
         location.y = read_le(stream, 2);
@@ -51,11 +49,11 @@ bool MapData::load(std::istream& stream) {
         for (auto& shape : target) for (auto& p : shape) if (!point(p)) return false;
         return true;
     };
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < next.fill.size(); ++i) {
         if (!read_geometry(next.fill[i], shape_counts[i])) return false;
     }
-    for (size_t i = 0; i < 2; ++i) {
-        if (!read_geometry(next.roads[i], shape_counts[i + 2])) return false;
+    for (size_t i = 0; i < next.roads.size(); ++i) {
+        if (!read_geometry(next.roads[i], shape_counts[i + next.fill.size()])) return false;
     }
     next.places.reserve(place_count);
     for (size_t i = 0; i < place_count; ++i) {

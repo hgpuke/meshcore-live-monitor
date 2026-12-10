@@ -37,6 +37,10 @@ struct Identity {
 
 class Registry {
 public:
+    Registry() = default;
+    Registry(const Registry&) = delete;
+    Registry& operator=(const Registry&) = delete;
+
     static constexpr size_t capacity = 512;
     using Nodes = std::map<std::string, Node, std::less<>>;
 

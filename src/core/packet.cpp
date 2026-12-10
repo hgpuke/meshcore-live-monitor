@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cmath>
 
 namespace meshmon {
 namespace {
@@ -162,7 +163,8 @@ std::optional<Observation> packet_report(std::string_view topic, std::string_vie
                                          bool& hash_mismatch) {
     hash_mismatch = false;
     const auto value = Json::parse(payload.begin(), payload.end(), nullptr, false);
-    auto packet = decode(string_field(value, "raw"));
+    const auto raw = string_field(value, "raw");
+    auto packet = decode(raw);
     if (!packet) return {};
     auto reported = string_field(value, "hash");
     if (reported.size() == 16 &&
@@ -171,9 +173,14 @@ std::optional<Observation> packet_report(std::string_view topic, std::string_vie
         hash_mismatch = reported != hash_text(packet->hash);
     }
     const auto direction = string_field(value, "direction");
-    return Observation{std::move(*packet), observer_key(topic, value),
-        direction == "rx" || direction == "RX" ? Direction::Rx :
-        direction == "tx" || direction == "TX" ? Direction::Tx : Direction::Unknown};
+    Direction observed = Direction::Unknown;
+    if (direction == "rx" || direction == "RX") observed = Direction::Rx;
+    if (direction == "tx" || direction == "TX") {
+        const double wire_length = number_field(value, "len");
+        // Some bridges log the pre-forward raw frame with the post-forward TX length.
+        if (std::isnan(wire_length) || wire_length == raw.size() / 2) observed = Direction::Tx;
+    }
+    return Observation{std::move(*packet), observer_key(topic, value), observed};
 }
 
 void registry_report(Registry& registry, std::string_view topic, std::string_view payload) {

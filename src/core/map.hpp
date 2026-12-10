@@ -25,8 +25,7 @@ struct Place {
 struct MapData {
     uint32_t west = 0, north = 0;
     uint16_t width = 0, height = 0;
-    bool osm = false;
-    std::array<std::vector<std::array<MapPoint, 3>>, 2> fill;
+    std::array<std::vector<std::array<MapPoint, 3>>, 3> fill;
     std::array<std::vector<std::array<MapPoint, 2>>, 2> roads;
     std::vector<Place> places;
     bool load(std::istream& stream);

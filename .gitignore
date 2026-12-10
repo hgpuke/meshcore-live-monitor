@@ -3,3 +3,5 @@
 /captures/
 /data/
 /*.bundle
+/deps/
+__pycache__/

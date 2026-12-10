@@ -107,11 +107,14 @@ void Traffic::refresh(Event& event) {
             it->second = {evidence, static_cast<uint8_t>(order)};
         }
     };
+    const auto signed_sender = registry_.get(event.packet.sender_key);
     const auto exact_transmitter = [&](const Frame& frame) -> const Node* {
         const Node* sender = nullptr;
         for (const auto& candidate : event.frames) {
             if (candidate.direction != Direction::Tx || !candidate.observer ||
                 candidate.hops != frame.hops || candidate.width != frame.width) continue;
+            if (!event.packet.flood() && signed_sender && candidate.hops.empty() &&
+                candidate.observer != signed_sender) continue;
             if (event.packet.flood()) {
                 const bool valid = candidate.hops.empty()
                     ? (event.packet.sender_key.empty() || event.packet.sender_key == candidate.observer->key) &&
@@ -127,7 +130,6 @@ void Traffic::refresh(Event& event) {
         }
         return sender;
     };
-    const auto signed_sender = registry_.get(event.packet.sender_key);
     if (event.packet.flood()) {
         const auto* sender = signed_sender;
         bool conflicting_origins = false;
@@ -167,23 +169,33 @@ void Traffic::refresh(Event& event) {
     } else {
         const auto* destination = resolve(event.packet.destination_prefix, false);
         for (const auto& frame : event.frames) {
+            // Firmware originates Direct ADVERTs as zero-hop broadcasts.
+            if (frame.hops.empty() && signed_sender && frame.direction == Direction::Rx) {
+                add(signed_sender, frame.observer, Evidence::Verified, 0);
+                continue;
+            }
             const auto* tx = exact_transmitter(frame);
+            const auto follows = [](const Frame& after, const Frame& before) {
+                return before.width == after.width && before.hops.size() > after.hops.size() &&
+                    std::equal(after.hops.rbegin(), after.hops.rend(), before.hops.rbegin());
+            };
             const Node* removed = nullptr;
+            const Node* prior_tx = nullptr;
             bool conflict = false;
+            bool prior_rx = false;
             for (const auto& previous : event.frames) {
-                if (previous.width != frame.width || previous.hops.size() != frame.hops.size() + 1 ||
-                    !std::equal(frame.hops.begin(), frame.hops.end(), previous.hops.begin() + 1)) continue;
+                if (previous.hops.size() != frame.hops.size() + 1 || !follows(frame, previous)) continue;
                 const auto* relay = resolve(previous.hops.front(), true);
                 if (!relay || (removed && removed != relay) || (tx && tx != relay)) {
                     conflict = true;
                     continue;
                 }
                 removed = relay;
-                auto* prior_tx = exact_transmitter(previous);
-                add(prior_tx, relay, previous.direction == Direction::Rx && previous.observer == relay
-                    ? Evidence::Verified : Evidence::Inferred, 0);
+                prior_tx = exact_transmitter(previous);
+                prior_rx |= previous.direction == Direction::Rx && previous.observer == relay;
             }
             ambiguous |= conflict;
+            if (!conflict) add(prior_tx, removed, prior_rx ? Evidence::Verified : Evidence::Inferred, 0);
             const auto* last = tx ? tx : conflict ? nullptr : removed;
             const auto* receiver = frame.hops.empty() ? destination : resolve(frame.hops.front(), true);
             if (frame.direction == Direction::Rx) {
@@ -191,6 +203,9 @@ void Traffic::refresh(Event& event) {
                     add(last, frame.observer, tx ? Evidence::Verified : Evidence::Inferred, 0);
                 }
             }
+            // Once a suffix is observed, retire the older version of that plan.
+            if (std::any_of(event.frames.begin(), event.frames.end(),
+                            [&](const Frame& next) { return follows(next, frame); })) continue;
             // Direct wire paths are the remaining route. Keep them separate from on-air evidence.
             const auto* prior = last;
             size_t order = 0;

@@ -1,7 +1,9 @@
 #include "core/traffic.hpp"
+#include "core/map.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -58,6 +60,38 @@ void packet_tests() {
     CHECK(!decode(signed_advert.substr(0, signed_advert.size() - 2) + "ab"));
 }
 
+void observer_tests() {
+    bool mismatch = false;
+    const auto topic = "meshcore/LPI/" + key("aa") + "/packets";
+    auto report = packet_report(topic, R"({"raw":"1501bb112233","direction":"tx","len":"7"})", mismatch);
+    CHECK(report && report->direction == Direction::Unknown);
+    CHECK(report->observer == key("aa") && !mismatch);
+    report = packet_report(topic, R"({"raw":"1501bb112233","direction":"TX","len":6,"hash":"0123456789ABCDEF"})", mismatch);
+    CHECK(report && report->direction == Direction::Tx && mismatch);
+    CHECK(!packet_report(topic, R"({"raw":[123]})", mismatch));
+}
+
+void viewport_tests() {
+    CHECK(web_mercator({0, 0}).x == 524288);
+    CHECK(web_mercator({0, 0}).y == 524288);
+    const auto linkoping = web_mercator({58.411, 15.621});
+    const auto norrkoping = web_mercator({58.590, 16.184});
+    CHECK(norrkoping.x > linkoping.x && norrkoping.y < linkoping.y);
+    Viewport view;
+    const auto before = view.screen(linkoping);
+    view.zoom(2.0, before);
+    const auto anchored = view.screen(linkoping);
+    CHECK(std::abs(anchored.x - before.x) < 0.01 && std::abs(anchored.y - before.y) < 0.01);
+    view.pan(30, 25);
+    const auto panned = view.screen(linkoping);
+    CHECK(std::abs(panned.x - anchored.x - 30) < 0.01 && std::abs(panned.y - anchored.y - 25) < 0.01);
+    view.reset();
+    CHECK(std::abs(view.screen(linkoping).x - before.x) < 0.01);
+    MapData map;
+    std::istringstream malformed("LPM2");
+    CHECK(!map.load(malformed));
+}
+
 void registry_tests(const std::string& captures) {
     Registry region;
     std::ifstream input(captures + "/meshat-corescope-lpi.json");
@@ -69,6 +103,9 @@ void registry_tests(const std::string& captures) {
     region.write(storage);
     Registry loaded;
     CHECK(loaded.import(storage) && loaded.nodes().size() == 101);
+    Registry page;
+    std::ifstream example(captures + "/meshat-corescope-nodes.json");
+    CHECK(page.import(example) && page.nodes().size() == 50);
     CHECK(!position(0, 0) && !position(91, 4) && position(0, 4));
 
     Registry registry;
@@ -155,6 +192,8 @@ void traffic_tests() {
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     packet_tests();
+    observer_tests();
+    viewport_tests();
     registry_tests(argv[1]);
     traffic_tests();
     std::cout << "core tests passed\n";
