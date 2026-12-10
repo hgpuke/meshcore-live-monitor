@@ -39,7 +39,8 @@ private:
     std::deque<Trail> paths_;
     lv_obj_t* map_object_;
     lv_obj_t* status_object_;
-    lv_font_t* small_font_ = nullptr;
+    lv_font_t* detail_font_ = nullptr;
+    lv_font_t* place_font_ = nullptr;
     lv_font_t* main_font_ = nullptr;
     int64_t time_ms_ = 0;
     uint64_t revision_ = 0;

@@ -8,11 +8,12 @@ Linuxprototypen är byggd. Från projektkatalogen startar `./build/meshcore-moni
 - LPI-registret importerades med 101 noder, varav 74 har position. Den paginerade exempelfilen lästes in med 50 noder. Skrivning och återläsning av nodcachen verifierades.
 - Tiominutersfilen gav 127 paketrapporter, 26 pakethändelser och 83 positionerbara länkar. Hashvärdena stämde där rapporterna innehöll dem. Originalfilerna i `captures/` har verifierats med SHA-256.
 - Den tidigare MQTT-insamlingen gav 66 LPI-paketrapporter vid kontrolluppspelning. Växling mellan Replay och Live samt mottagning via MQTT-adaptern verifierades med inspelade rapporter och ett ersatt mosquitto-gränssnitt.
+- Live verifierades också mot Meshat.se under läsbarhetstestet. En TLS-prenumeration gav 13 paketrapporter och en pakethändelse.
 - En tvåminuters körning med accelererad replay behandlade drygt 27 000 paketrapporter. RSS låg på cirka 17 MiB efter uppvärmning. ESP32:s minnesbehov behöver mätas separat.
 
 ## Återstår
 
-Verifiera Live mot Meshat.se och kontrollera den fysiska fönstervisningen på laptopen. Sandlådan gav DNS-fel för MQTT och HTTPS, blockerade lokal TCP-bindning och saknade tillgång till X11. [README](README.md) innehåller bygg- och startkommandon.
+Kontrollera läsbarheten på den fysiska displayen. Läsbarhetstestets skärmbilder togs i SDL:s dummy-drivrutin. [README](README.md) innehåller bygg- och startkommandon.
 
 Inför ESP32-portningen behöver flash/RAM-budget och displaydrivrutin kontrolleras. Kärnans kryptofunktioner och Linuxadaptrarna ersätts då av plattformens motsvarigheter. Standardkartan kan byggas om offline från det incheckade utdraget.
 

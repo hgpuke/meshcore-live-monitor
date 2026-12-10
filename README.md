@@ -26,6 +26,8 @@ Kör från projektkatalogen med originalfilerna i `captures/`.
 
 Standardhastigheten för Replay är 1×. Använd `--loop` för kontinuerlig uppspelning eller `--replay FIL` för en annan inspelning. Klicka på datakällan längst ned eller tryck **L** eller **R** för att växla. Dra kartan eller använd piltangenterna för panorering. **+**, **−** och **0** zoomar och återställer kartan. Klicka på en nod för att visa dess namn.
 
+Heldragna länkar är verifierade. Streckade länkar är härledda och prickade länkar visar återstående hopp. Fler ortnamn och vägar visas vid inzoomning.
+
 Live prenumererar på `meshcore/LPI/#` hos `mqtt.meshat.se:8883` och kontrollerar servercertifikatet med systemets CA-lager. Vid första växlingen till Live försöker programmet uppdatera nodregistret över HTTPS. Kör med `--nodes FIL` för ett lokalt register eller `--refresh-nodes` för att uppdatera även i Replay. Senast kända noddata sparas i `data/nodes-lpi.json`. Använd `--no-cache` för en körning som enbart utgår från källregistret.
 
 För körning utan fönstersystem kan du använda `SDL_VIDEODRIVER=dummy` tillsammans med `--run-for SEK` och `--screenshot FIL.ppm`.
