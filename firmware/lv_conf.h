@@ -8,6 +8,7 @@
 #define LV_USE_FLOAT 1
 #define LV_USE_OS LV_OS_NONE
 #define LV_FONT_MONTSERRAT_12 1
+#define LV_FONT_MONTSERRAT_16 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_12
 #define LV_USE_FREETYPE 0
 

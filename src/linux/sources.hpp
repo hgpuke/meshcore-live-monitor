@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/mqtt.hpp"
+
 #include "core/source.hpp"
 #include "mosquitto_api.hpp"
 
@@ -35,11 +37,11 @@ private:
 };
 
 struct Broker {
-    std::string host = "mqtt.meshat.se";
-    int port = 8883;
+    std::string host = mqtt_host;
+    int port = mqtt_port;
     std::string ca_file;
-    std::string user = "msh";
-    std::string password = "msh";
+    std::string user = mqtt_user;
+    std::string password = mqtt_password;
 };
 
 class MqttSource final : public Source {

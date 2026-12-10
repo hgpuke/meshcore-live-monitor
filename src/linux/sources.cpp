@@ -14,7 +14,7 @@
 
 namespace meshmon {
 namespace {
-constexpr size_t max_message = 32768;
+constexpr size_t max_message = max_mqtt_payload;
 constexpr size_t mqtt_queue = 48;
 
 std::optional<int64_t> timestamp(const std::string& value) {
@@ -188,7 +188,7 @@ void MqttSource::run() {
         }
         mosquitto_connect_callback_set(instance, [](mosquitto* client, void* userdata, int rc) {
             auto& self = *static_cast<MqttSource*>(userdata);
-            if (rc != 0 || !self.enabled_ || mosquitto_subscribe(client, nullptr, "meshcore/LPI/#", 0) != 0) {
+            if (rc != 0 || !self.enabled_ || mosquitto_subscribe(client, nullptr, mqtt_topic, 0) != 0) {
                 mosquitto_disconnect(client);
             }
         });

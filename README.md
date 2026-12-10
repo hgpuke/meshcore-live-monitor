@@ -34,11 +34,13 @@ För körning utan fönstersystem kan du använda `SDL_VIDEODRIVER=dummy` tillsa
 
 ## Freenove FNK0114S
 
-Aktivera ESP-IDF 6.1 och kör från projektroten. CMake återanvänder LVGL 9.5.0 i `deps/lvgl/` eller hämtar samma utgåva.
+Sätt i ett FAT-formaterat microSD-kort med `lpi.lpm`, `nodes-lpi.json` och `wifi.txt` i roten. Skriv SSID på första raden och lösenord på andra raden i `wifi.txt`. Använd UTF-8 utan BOM, utan citattecken. Filen ignoreras av Git.
+
+Aktivera ESP-IDF 6.1 och kör från projektroten. CMake återanvänder LVGL 9.5.0 och JSON 3.11.2 från `deps/` eller hämtar dem. ESP-IDF:s komponenthanterare installerar ESP-MQTT 1.1.0.
 
 ```bash
-IDF_COMPONENT_MANAGER=0 idf.py -C firmware -B "$PWD/build-fnk0114s" build
-IDF_COMPONENT_MANAGER=0 idf.py -C firmware -B "$PWD/build-fnk0114s" -p /dev/ttyUSB0 flash monitor
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp2" build
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp2" -p /dev/ttyUSB0 flash monitor
 ```
 
-Byt port vid behov. Sätt i ett FAT-formaterat SD-kort med `lpi.lpm` i roten. Vid 115200 baud visar `meshmon` PSRAM, ledigt internt heap och största lediga interna block i byte efter varje initieringssteg. Avsluta monitorn med **Ctrl+]**. [Freenoves pinout](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/Preface.html#gpio-pinout-table) och [kortets TFT_eSPI-konfiguration](https://github.com/Freenove/Freenove_ESP32_Display/tree/main/Libraries/FNK0114S_4.0inch_ST7796) ligger till grund för SPI-anslutningarna.
+Byt port vid behov. Vid 115200 baud visar `meshmon` ledigt internt heap, största lediga interna block och lägsta interna heap i byte. Vid lyckad anslutning följer WiFi, NTP, MQTT/TLS och bekräftad prenumeration i loggen. Avsluta monitorn med **Ctrl+]**. [Freenoves pinout](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/Preface.html#gpio-pinout-table) och [kortets TFT_eSPI-konfiguration](https://github.com/Freenove/Freenove_ESP32_Display/tree/main/Libraries/FNK0114S_4.0inch_ST7796) ligger till grund för SPI-anslutningarna.

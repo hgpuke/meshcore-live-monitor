@@ -20,6 +20,6 @@ Länkar som täcks av sina ändpunkters nodmarkörer visas nu som en heldragen e
 
 Kontrollera läsbarheten på den fysiska displayen. Läsbarhetstestets skärmbilder togs i SDL:s dummy-drivrutin. [README](README.md) innehåller bygg- och startkommandon.
 
-FNK0114S-firmwaren bygger med ESP-IDF 6.1 och delar LPM2-läsare, projektion och kartgeometri med Linux. Nästa steg är att på kortet kontrollera ST7796-bilden, SD-monteringen och de seriella minnesvärdena. Touch, nätverk och trafik tillkommer i senare etapper.
+Etapp 1 är verifierad på FNK0114S. Efter första kartbilden återstod 247 852 byte internt heap med största block 122 880 byte och 0 byte PSRAM. Etapp 2 bygger med delad nodimport och nodgrafik, WiFi från SD, NTP och passiv MQTT över verifierad TLS. PSRAM-initieringen är avstängd. Nästa hårdvarutest gäller nodbild, återanslutning, paketräknare och seriella heapvärden under TLS och livetrafik.
 
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.

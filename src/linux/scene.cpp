@@ -21,7 +21,8 @@ constexpr double short_trace_px = 14; // Two node markers with too little expose
 struct Palette {
     BaseMapPalette map;
     uint32_t panel, border, foreground, label, muted, halo;
-    uint32_t node_outline, relay, node, selected;
+    NodePalette nodes;
+    uint32_t selected;
     uint32_t link_outline, planned;
     uint32_t live_badge, replay_badge, connecting, subscribed, error;
     uint32_t packet;
@@ -30,7 +31,7 @@ struct Palette {
 constexpr Palette light_palette{
     light_base_map,
     0xf4f7f8, 0x9babb0, 0x192c35, 0x30464b, 0x506973, 0xf1f6f5, // Text and panels
-    0x263e49, 0x70b69d, 0x9bbdd3, 0x14735f, // Nodes
+    light_nodes, 0x14735f, // Nodes
     0xf1f7f5, 0x4d6079, // Links
     0xc6e8d9, 0xd4e5f3, 0x855309, 0x146248, 0x9e3430, // Status
     0xe65c00,
@@ -39,7 +40,7 @@ constexpr Palette light_palette{
 constexpr Palette dark_palette{
     dark_base_map,
     0x101b25, 0x52636c, 0xf6f9fa, 0xd7e3e7, 0xa2b4be, 0x0a1219,
-    0x0a1219, 0xb9eddd, 0x9eb5c5, 0x406d63,
+    dark_nodes, 0x406d63,
     0x0a1219, 0xafc2d7,
     0x1d4e41, 0x314d67, 0xffd385, 0x94f0c4, 0xffb4a9,
     0xff9500,
@@ -451,17 +452,13 @@ void Scene::draw_map(lv_layer_t* layer) {
     for (const auto& [key, node] : registry_.nodes()) {
         if (!node.location) continue;
         const auto p = view_.screen(web_mercator(*node.location));
-        if (!visible(p, 5)) continue;
-        const bool relay = node.role == Role::Repeater || node.role == Role::Room;
-        const int radius = relay ? 4 : 3;
-        dot(layer, p, radius, theme.node_outline);
-        dot(layer, p, radius - 1, relay ? theme.relay : theme.node);
-        if (relay) dot(layer, p, 1, theme.node_outline);
+        const int radius = draw_map_node(layer, p, node.role, theme.nodes);
+        if (!radius) continue;
         markers[marker_count++] = {px(p.x) - radius, px(p.y) - radius, px(p.x) + radius, px(p.y) + radius};
     }
     for (size_t i = 0; i < pulse_count; ++i) {
         const auto& pulse = pulses[i];
-        dot(layer, pulse.position, 6, theme.node_outline);
+        dot(layer, pulse.position, 6, theme.nodes.outline);
         dot(layer, pulse.position, 4, pulse.color);
         dot(layer, pulse.position, 2, 0xffffff);
     }
@@ -541,7 +538,7 @@ void Scene::draw_map(lv_layer_t* layer) {
 
     if (selected_ && selected_->location) {
         const auto p = view_.screen(web_mercator(*selected_->location));
-        dot(layer, p, 6, theme.node_outline);
+        dot(layer, p, 6, theme.nodes.outline);
         dot(layer, p, 5, 0xf6f9fa);
         dot(layer, p, 2, theme.selected);
         const auto name = selected_->name.empty() ? selected_->key.substr(0, 12) : selected_->name;

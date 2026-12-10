@@ -1,6 +1,7 @@
 #pragma once
 
 #include "crypto.hpp"
+#include "mqtt.hpp"
 #include "registry.hpp"
 
 #include <vector>
@@ -27,8 +28,6 @@ struct Observation {
     Direction direction = Direction::Unknown;
 };
 
-enum class Topic { Other, Packets, Status, Neighbors };
-Topic topic_type(std::string_view topic);
 std::optional<Packet> decode(std::string_view raw);
 std::optional<Observation> packet_report(std::string_view topic, std::string_view payload,
                                          bool& hash_mismatch);

@@ -73,19 +73,7 @@ std::string observer_key(std::string_view topic, const Json& value) {
     return in_topic.empty() ? in_body : in_topic;
 }
 
-bool has_suffix(std::string_view value, std::string_view suffix) {
-    return value.size() > suffix.size() && value.substr(value.size() - suffix.size()) == suffix;
-}
 } // namespace
-
-Topic topic_type(std::string_view topic) {
-    constexpr std::string_view prefix = "meshcore/LPI/";
-    if (topic.substr(0, prefix.size()) != prefix) return Topic::Other;
-    if (has_suffix(topic, "/packets")) return Topic::Packets;
-    if (has_suffix(topic, "/status")) return Topic::Status;
-    if (has_suffix(topic, "/neighbors")) return Topic::Neighbors;
-    return Topic::Other;
-}
 
 std::optional<Packet> decode(std::string_view raw) {
     if (raw.size() < 6 || raw.size() > 2 * 255 || raw.size() % 2 != 0) return {};

@@ -5,3 +5,5 @@
 /*.bundle
 /deps/
 __pycache__/
+/firmware/managed_components/
+wifi.txt

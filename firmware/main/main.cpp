@@ -1,13 +1,12 @@
 #include "presentation/base_map.hpp"
+#include "live.hpp"
+#include "memory.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
-#include "esp_heap_caps.h"
 #include "esp_lcd_io_spi.h"
 #include "esp_lcd_panel_io.h"
-#include "esp_log.h"
-#include "esp_psram.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -16,13 +15,15 @@
 #include "src/draw/sw/lv_draw_sw_utils.h"
 
 #include <cmath>
+#include <cinttypes>
+#include <cstdio>
 #include <fstream>
 #include <initializer_list>
 
 namespace {
-constexpr char tag[] = "meshmon";
 constexpr char sd_root[] = "/sdcard";
 constexpr char map_path[] = "/sdcard/lpi.lpm";
+constexpr char nodes_path[] = "/sdcard/nodes-lpi.json";
 constexpr int width = meshmon::Viewport::width, height = 320, draw_rows = 16;
 constexpr size_t draw_bytes = width * draw_rows * sizeof(uint16_t);
 
@@ -36,12 +37,10 @@ SemaphoreHandle_t transfer_done;
 meshmon::MapData map;
 meshmon::Viewport view;
 
-void memory(const char* stage) {
-    constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    const auto psram = esp_psram_is_initialized() ? esp_psram_get_size() : 0;
-    ESP_LOGI(tag, "%s: psram=%zu B, internal_free=%zu B, internal_largest=%zu B", stage, psram,
-             heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
-}
+meshmon::Registry registry;
+lv_obj_t* wifi_label;
+lv_obj_t* mqtt_label;
+lv_obj_t* reports_label;
 
 void delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
@@ -169,6 +168,21 @@ bool load_map() {
     return file && map.load(file);
 }
 
+bool load_nodes() {
+    std::ifstream file(nodes_path);
+    return file && registry.import(file);
+}
+
+void update_status(live::Status current) {
+    static live::Status previous{nullptr, nullptr, UINT32_MAX};
+    if (current.wifi != previous.wifi) lv_label_set_text_static(wifi_label, current.wifi);
+    if (current.mqtt != previous.mqtt) lv_label_set_text_static(mqtt_label, current.mqtt);
+    if (current.reports != previous.reports) {
+        lv_label_set_text_fmt(reports_label, "%" PRIu32 " rapp", current.reports);
+    }
+    previous = current;
+}
+
 // The stock LVGL Montserrat font has no Swedish accents.
 std::string screen_name(const std::string& name) {
     std::string result;
@@ -189,7 +203,7 @@ std::string screen_name(const std::string& name) {
     return result;
 }
 
-void show(const char* status, bool map_ready) {
+void show(const char* map_status, bool map_ready) {
     auto* screen = lv_screen_active();
     lv_obj_set_style_bg_color(screen, lv_color_hex(0xf4f7f8), 0);
     if (map_ready) {
@@ -198,7 +212,14 @@ void show(const char* status, bool map_ready) {
         lv_obj_set_size(terrain, width, meshmon::Viewport::height);
         lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
-            meshmon::draw_base_map(lv_event_get_layer(event), map, view, meshmon::light_base_map);
+            auto* layer = lv_event_get_layer(event);
+            meshmon::draw_base_map(layer, map, view, meshmon::light_base_map);
+            for (const auto& [key, node] : registry.nodes()) {
+                if (node.location) {
+                    const auto point = view.screen(meshmon::web_mercator(*node.location));
+                    meshmon::draw_map_node(layer, point, node.role, meshmon::light_nodes);
+                }
+            }
         }, LV_EVENT_DRAW_MAIN, nullptr);
 
         for (const auto& place : map.places) {
@@ -215,14 +236,29 @@ void show(const char* status, bool map_ready) {
             lv_obj_set_pos(label, x, y);
         }
     }
-    auto* label = lv_label_create(screen);
-    lv_label_set_text_static(label, status);
-    lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
-    lv_obj_align(label, LV_ALIGN_BOTTOM_LEFT, 8, -8);
+    auto* attribution = lv_label_create(screen);
+    lv_label_set_text_static(attribution, map_status);
+    lv_obj_set_style_text_color(attribution, lv_color_hex(0x192c35), 0);
+    lv_obj_align(attribution, map_ready ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_CENTER, -8,
+                 map_ready ? meshmon::Viewport::height - 16 : 0);
+
+    const auto status_field = [&](int x) {
+        auto* label = lv_label_create(screen);
+        lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
+        lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
+        lv_obj_set_pos(label, x, meshmon::Viewport::height + 7);
+        return label;
+    };
+    wifi_label = status_field(56);
+    mqtt_label = status_field(185);
+    reports_label = status_field(327);
+    lv_label_set_text_static(status_field(8), "LPI");
+    update_status({"WiFi", "MQTT av", 0});
     lv_refr_now(nullptr);
     ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
     memory("first frame");
 }
+
 } // namespace
 
 extern "C" void app_main() {
@@ -246,10 +282,20 @@ extern "C" void app_main() {
             ESP_LOGE(tag, "Could not read LPM2 map %s", map_path);
         }
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
-        show(map_ready ? "LPI   |   Made with Natural Earth" : "Could not read lpi.lpm", map_ready);
+        const bool nodes_ready = load_nodes();
+        if (nodes_ready) {
+            ESP_LOGI(tag, "Loaded %s: %zu nodes", nodes_path, registry.nodes().size());
+        } else {
+            ESP_LOGW(tag, "Could not import %s", nodes_path);
+        }
+        memory(nodes_ready ? "node registry imported" : "node registry failed");
+        show(map_ready ? "Made with Natural Earth" : "Could not read lpi.lpm", map_ready);
+        if (map_ready && nodes_ready) memory("nodes rendered");
     }
 
+    live::start();
     while (true) {
+        update_status(live::poll());
         lv_timer_handler();
         delay_ms(20);
     }

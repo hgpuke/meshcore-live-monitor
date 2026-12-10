@@ -75,4 +75,28 @@ void draw_base_map(lv_layer_t* layer, const MapData& map, const Viewport& view, 
     }
 }
 
+int draw_map_node(lv_layer_t* layer, Point point, Role role, const NodePalette& palette) {
+    constexpr int margin = 5;
+    if (point.x < -margin || point.x >= Viewport::width + margin ||
+        point.y < -margin || point.y >= Viewport::height + margin) return 0;
+    const int x = std::lround(point.x), y = std::lround(point.y);
+    const auto& clip = layer->_clip_area;
+    const bool relay = role == Role::Repeater || role == Role::Room;
+    const int radius = relay ? 4 : 3;
+    if (x + radius < clip.x1 || x - radius > clip.x2 ||
+        y + radius < clip.y1 || y - radius > clip.y2) return radius;
+    const auto dot = [&](int r, uint32_t color) {
+        const lv_area_t area{x - r, y - r, x + r, y + r};
+        lv_draw_rect_dsc_t dsc;
+        lv_draw_rect_dsc_init(&dsc);
+        dsc.bg_color = lv_color_hex(color);
+        dsc.radius = r + 1;
+        lv_draw_rect(layer, &dsc, &area);
+    };
+    dot(radius, palette.outline);
+    dot(radius - 1, relay ? palette.relay : palette.node);
+    if (relay) dot(1, palette.outline);
+    return radius;
+}
+
 } // namespace meshmon

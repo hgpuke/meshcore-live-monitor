@@ -1,0 +1,305 @@
+#include "live.hpp"
+#include "memory.hpp"
+#include "core/mqtt.hpp"
+
+#include "esp_crt_bundle.h"
+#include "esp_event.h"
+#include "esp_netif_sntp.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "mqtt_client.h"
+#include "nvs_flash.h"
+
+#if !defined(CONFIG_MBEDTLS_HAVE_TIME_DATE) || !defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
+#error "Use the etapp 2 sdkconfig with certificate bundle and certificate date checks"
+#endif
+
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+
+namespace live {
+namespace {
+constexpr char wifi_file[] = "/sdcard/wifi.txt";
+constexpr uint32_t retry_ms = 3000, suback_timeout_ms = 10'000;
+enum class Link { Config, Connecting, Ready, Down, Error };
+enum class Broker { Down, Connecting, Subscribing, Online };
+
+std::atomic<Link> wifi{Link::Config};
+std::atomic<Broker> broker{Broker::Down};
+std::atomic<bool> time_ready{false};
+std::atomic<uint32_t> link_generation{0}, mqtt_generation{0};
+std::atomic<uint32_t> last_wifi_failure{0}, subscription_started{0}, reports{0};
+std::atomic<esp_mqtt_client_handle_t> client{nullptr};
+
+// The MQTT callback runs on the client task. Fragment state lives there.
+int subscribe_id = -1;
+bool packet_pending = false;
+uint32_t last_traffic_log = 0;
+
+uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+
+bool read_line(FILE* file, uint8_t* result, size_t capacity) {
+    char line[67]; // Up to 64 bytes followed by CRLF and NUL.
+    if (!std::fgets(line, sizeof line, file)) return false;
+    size_t len = std::strlen(line);
+    if (len && line[len - 1] == '\n') --len;
+    else if (!std::feof(file)) return false;
+    if (len && line[len - 1] == '\r') --len;
+    if (len > capacity) return false;
+    std::memcpy(result, line, len);
+    return true;
+}
+
+bool load_wifi(wifi_config_t& config) {
+    FILE* file = std::fopen(wifi_file, "r");
+    if (!file) return false;
+    const bool ok = read_line(file, config.sta.ssid, sizeof config.sta.ssid) &&
+                    config.sta.ssid[0] &&
+                    read_line(file, config.sta.password, sizeof config.sta.password);
+    std::fclose(file);
+    return ok;
+}
+
+void on_time(timeval*) {
+    if (!time_ready.load()) {
+        memory("NTP synchronized");
+        time_ready = true;
+    }
+}
+
+void on_wifi(void*, esp_event_base_t base, int32_t event, void* data) {
+    const bool disconnected = base == WIFI_EVENT && event == WIFI_EVENT_STA_DISCONNECTED;
+    const bool lost_ip = base == IP_EVENT && event == IP_EVENT_STA_LOST_IP && wifi == Link::Ready;
+    if (disconnected || lost_ip) {
+        ++link_generation;
+        last_wifi_failure = now_ms();
+        wifi = Link::Down;
+        broker = Broker::Down;
+        if (disconnected) {
+            ESP_LOGI(tag, "WiFi disconnected, reason=%u",
+                     static_cast<unsigned>(static_cast<wifi_event_sta_disconnected_t*>(data)->reason));
+        } else {
+            ESP_LOGW(tag, "WiFi lost IPv4");
+            esp_wifi_disconnect();
+        }
+        if (auto mqtt = client.load()) esp_mqtt_client_disconnect(mqtt);
+    } else if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) {
+        if (wifi == Link::Ready) return;
+        memory("WiFi connected (IPv4)");
+        if (!time_ready) {
+            const auto result = esp_netif_sntp_start();
+            if (result != ESP_OK) ESP_LOGE(tag, "NTP start: %s", esp_err_to_name(result));
+        }
+        wifi = Link::Ready;
+    }
+}
+
+bool current_link() {
+    return wifi == Link::Ready && mqtt_generation == link_generation.load();
+}
+
+void count_packet(const esp_mqtt_event_t& event) {
+    if (event.current_data_offset == 0 && event.topic && event.topic_len > 0) {
+        packet_pending = !event.retain && event.topic_len <= 256 &&
+                         event.total_data_len > 0 && event.total_data_len <= meshmon::max_mqtt_payload &&
+                         meshmon::topic_type({event.topic, static_cast<size_t>(event.topic_len)}) ==
+                             meshmon::Topic::Packets;
+    }
+    if (!packet_pending || event.current_data_offset + event.data_len != event.total_data_len) return;
+    packet_pending = false;
+    const auto count = ++reports;
+    const auto now = now_ms();
+    if (count == 1 || now - last_traffic_log >= 15'000) {
+        last_traffic_log = now;
+        ESP_LOGI(tag, "Live packet reports: %" PRIu32, count);
+        memory("live traffic");
+    }
+}
+
+void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
+    const auto* event = static_cast<esp_mqtt_event_t*>(data);
+    switch (id) {
+    case MQTT_EVENT_BEFORE_CONNECT:
+        mqtt_generation = link_generation.load();
+        broker = Broker::Connecting;
+        break;
+    case MQTT_EVENT_CONNECTED:
+        if (!current_link()) {
+            esp_mqtt_client_disconnect(event->client);
+            break;
+        }
+        memory("MQTT/TLS connected");
+        subscribe_id = esp_mqtt_client_subscribe(event->client, meshmon::mqtt_topic, 0);
+        if (subscribe_id < 0) {
+            ESP_LOGW(tag, "MQTT subscribe request failed");
+            broker = Broker::Down;
+            esp_mqtt_client_disconnect(event->client);
+        } else {
+            subscription_started = now_ms();
+            broker = Broker::Subscribing;
+        }
+        break;
+    case MQTT_EVENT_SUBSCRIBED: {
+        if (!current_link() || event->msg_id != subscribe_id) break;
+        const bool granted = event->data_len == 1 && event->data && event->data[0] == 0;
+        auto expected = Broker::Subscribing;
+        if (!broker.compare_exchange_strong(expected, granted ? Broker::Online : Broker::Down)) break;
+        if (granted) {
+            memory("MQTT subscription confirmed");
+        } else {
+            ESP_LOGW(tag, "MQTT subscription refused");
+            esp_mqtt_client_disconnect(event->client);
+        }
+        break;
+    }
+    case MQTT_EVENT_DATA:
+        if (current_link() && (broker == Broker::Online || broker == Broker::Subscribing)) count_packet(*event);
+        break;
+    case MQTT_EVENT_DISCONNECTED:
+        packet_pending = false;
+        broker = Broker::Down;
+        ESP_LOGI(tag, "MQTT disconnected");
+        break;
+    case MQTT_EVENT_ERROR:
+        broker = Broker::Down;
+        if (const auto* error = event->error_handle) {
+            ESP_LOGW(tag, "MQTT error: type=%d connack=%d tls=0x%x stack=0x%x verify=0x%x errno=%d",
+                     error->error_type, error->connect_return_code, error->esp_tls_last_esp_err,
+                     error->esp_tls_stack_err, error->esp_tls_cert_verify_flags, error->esp_transport_sock_errno);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+bool start_mqtt() {
+    esp_mqtt_client_config_t config{};
+    config.broker.address.hostname = meshmon::mqtt_host;
+    config.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
+    config.broker.address.port = meshmon::mqtt_port;
+    config.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+    config.credentials.username = meshmon::mqtt_user;
+    config.credentials.authentication.password = meshmon::mqtt_password;
+    config.session.protocol_ver = MQTT_PROTOCOL_V_3_1_1;
+    config.session.keepalive = 30;
+    config.network.reconnect_timeout_ms = retry_ms;
+    config.network.timeout_ms = 5000;
+    config.buffer.size = 2048;
+    auto mqtt = esp_mqtt_client_init(&config);
+    if (!mqtt) return false;
+    auto result = esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, on_mqtt, nullptr);
+    if (result == ESP_OK) result = esp_mqtt_client_start(mqtt);
+    if (result == ESP_OK) {
+        client = mqtt;
+        return true;
+    }
+    ESP_LOGE(tag, "MQTT start: %s", esp_err_to_name(result));
+    esp_mqtt_client_destroy(mqtt);
+    return false;
+}
+
+esp_err_t init_wifi(wifi_config_t& config) {
+    esp_err_t result = nvs_flash_init();
+    if (result == ESP_OK) result = esp_netif_init();
+    if (result == ESP_OK) result = esp_event_loop_create_default();
+    if (result != ESP_OK) return result;
+    if (!esp_netif_create_default_wifi_sta()) return ESP_ERR_NO_MEM;
+
+    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    sntp.start = false;
+    sntp.wait_for_sync = false;
+    sntp.sync_cb = on_time;
+    result = esp_netif_sntp_init(&sntp);
+    if (result != ESP_OK) return result;
+
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    result = esp_wifi_init(&init);
+    if (result == ESP_OK) result = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (result == ESP_OK) result = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (result == ESP_OK) result = esp_wifi_set_config(WIFI_IF_STA, &config);
+    if (result == ESP_OK) result = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi, nullptr);
+    if (result == ESP_OK) result = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, nullptr);
+    if (result == ESP_OK) result = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_wifi, nullptr);
+    if (result == ESP_OK) result = esp_wifi_start();
+    return result;
+}
+
+void connect_wifi() {
+    wifi = Link::Connecting;
+    const auto result = esp_wifi_connect();
+    if (result != ESP_OK) {
+        ESP_LOGW(tag, "WiFi connect: %s", esp_err_to_name(result));
+        last_wifi_failure = now_ms();
+        wifi = Link::Down;
+    }
+}
+} // namespace
+
+void start() {
+    wifi_config_t config{};
+    if (!load_wifi(config)) {
+        ESP_LOGW(tag, "Missing or invalid %s", wifi_file);
+        return;
+    }
+    const auto result = init_wifi(config);
+    if (result != ESP_OK) {
+        wifi = Link::Error;
+        ESP_LOGE(tag, "WiFi init: %s", esp_err_to_name(result));
+        memory("WiFi init failed");
+        return;
+    }
+    connect_wifi();
+}
+
+Status poll() {
+    static uint32_t last_mqtt_failure = 0;
+    static bool mqtt_start_failed = false;
+    if (wifi == Link::Down) {
+        const auto failure = last_wifi_failure.load();
+        if (now_ms() - failure >= retry_ms) connect_wifi();
+    }
+
+    const char* wifi_text = "WiFi config";
+    const char* mqtt_text = "MQTT av";
+    switch (wifi.load()) {
+    case Link::Config: break;
+    case Link::Error: wifi_text = "WiFi fel"; break;
+    case Link::Down: wifi_text = "WiFi nere"; break;
+    case Link::Connecting: wifi_text = "WiFi ansl."; break;
+    case Link::Ready:
+        wifi_text = "WiFi OK";
+        if (!time_ready) {
+            mqtt_text = "MQTT: NTP";
+            break;
+        }
+        if (!client && (!mqtt_start_failed || now_ms() - last_mqtt_failure >= retry_ms)) {
+            mqtt_start_failed = !start_mqtt();
+            last_mqtt_failure = now_ms();
+            if (mqtt_start_failed) memory("MQTT start failed");
+        }
+        mqtt_text = "MQTT nere";
+        if (current_link()) {
+            auto state = broker.load();
+            const auto sent = subscription_started.load();
+            if (state == Broker::Subscribing && now_ms() - sent >= suback_timeout_ms) {
+                if (broker.compare_exchange_strong(state, Broker::Down)) {
+                    ESP_LOGW(tag, "MQTT SUBACK timeout");
+                    esp_mqtt_client_disconnect(client.load());
+                }
+            }
+            switch (broker.load()) {
+            case Broker::Down: break;
+            case Broker::Connecting: mqtt_text = "MQTT: TLS"; break;
+            case Broker::Subscribing: mqtt_text = "MQTT: SUB"; break;
+            case Broker::Online: mqtt_text = "MQTT OK"; break;
+            }
+        }
+        break;
+    }
+    return {wifi_text, mqtt_text, reports};
+}
+
+} // namespace live
