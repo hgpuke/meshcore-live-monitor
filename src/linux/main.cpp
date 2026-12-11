@@ -285,8 +285,8 @@ int run(const Options& config) {
         if (pressed(SDL_SCANCODE_L) && !live) switch_to(true);
         if (pressed(SDL_SCANCODE_R) && (live || source->state() != SourceState::Replay)) switch_to(false);
         if (pressed(SDL_SCANCODE_T)) scene.toggle_theme();
-        if (map_plus) scene.zoom(1.25);
-        if (map_minus) scene.zoom(0.8);
+        if (map_plus) scene.zoom(Viewport::zoom_step);
+        if (map_minus) scene.zoom(1.0 / Viewport::zoom_step);
         if (pressed(SDL_SCANCODE_0)) scene.reset();
         if (keys[SDL_SCANCODE_LEFT]) scene.pan(5, 0);
         if (keys[SDL_SCANCODE_RIGHT]) scene.pan(-5, 0);
@@ -308,8 +308,8 @@ int run(const Options& config) {
         if (!held && down && !dragging) {
             if (anchor.y >= Viewport::height && anchor.x < 76) switch_to(!live);
             else if (anchor.x >= 446 && anchor.y >= 8 && anchor.y < 83) {
-                if (anchor.y < 32) scene.zoom(1.25);
-                else if (anchor.y < 57) scene.zoom(0.8);
+                if (anchor.y < 32) scene.zoom(Viewport::zoom_step);
+                else if (anchor.y < 57) scene.zoom(1.0 / Viewport::zoom_step);
                 else scene.reset();
             } else if (anchor.y < Viewport::height) scene.select(anchor);
         }

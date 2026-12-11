@@ -184,17 +184,11 @@ bool TrafficView::advance(int64_t now) {
     now_ = now;
 
     if (navigating()) {
-        // Paint two adjacent tiles at a time for navigation. Each trace's
-        // temporary layer still uses the original 80 x 16 pixel tiles.
-        for (int band = 0; band < 2 && navigating(); ++band) {
-            auto area = tile_area(nav_cursor_);
-            dirty_.reset(nav_cursor_++);
-            if (nav_cursor_ % cols != 0) {
-                area.x2 = tile_area(nav_cursor_).x2;
-                dirty_.reset(nav_cursor_++);
-            }
-            lv_obj_invalidate_area(object_, &area);
-        }
+        // A whole row of damage tiles fits the 480 x 16 RGB565 buffer.
+        auto band = tile_area(nav_cursor_);
+        band.x2 = Viewport::width - 1;
+        for (int col = 0; col < cols; ++col) dirty_.reset(nav_cursor_++);
+        lv_obj_invalidate_area(object_, &band);
         return true;
     }
 
@@ -211,6 +205,18 @@ bool TrafficView::advance(int64_t now) {
 }
 
 void TrafficView::draw_links(lv_layer_t* layer) const {
+    const auto clip = layer->_clip_area;
+    constexpr int width = tile_width * 2;
+    // Keep the per-region traffic limits and small ARGB layers on a full band.
+    for (int32_t x = clip.x1; x <= clip.x2; x += width) {
+        layer->_clip_area.x1 = x;
+        layer->_clip_area.x2 = std::min(clip.x2, x + width - 1);
+        draw_links_in_clip(layer);
+    }
+    layer->_clip_area = clip;
+}
+
+void TrafficView::draw_links_in_clip(lv_layer_t* layer) const {
     const auto& clip = layer->_clip_area;
     // Keep LVGL's queued dash/ring draw tasks bounded even at a busy junction.
     draw_recent<8>(traces_, [&](const Stroke& s) { return touches(s, clip, true); },

@@ -3,6 +3,7 @@
 #include "memory.hpp"
 #include "traffic_view.hpp"
 #include "touch.hpp"
+#include "strip_map.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -43,8 +44,10 @@ esp_lcd_panel_io_handle_t lcd;
 SemaphoreHandle_t transfer_done;
 volatile uint32_t lcd_clock_reg;
 meshmon::MapData map;
+StripMap strip_map;
 meshmon::Viewport view, requested_view;
 bool view_pending = false;
+int64_t navigation_started_us = 0;
 
 constexpr size_t node_limit = 144;
 meshmon::Registry registry{node_limit};
@@ -234,7 +237,9 @@ esp_err_t mount_sd() {
 
 bool load_map() {
     std::ifstream file(map_path, std::ios::binary);
-    return file && map.load(file);
+    if (!file || !map.load(file) || !strip_map.load(map)) return false;
+    strip_map.project(view);
+    return true;
 }
 
 bool load_nodes() {
@@ -267,10 +272,13 @@ void apply_navigation() {
     view_pending = false;
     const auto current = view.world({0, 0}), requested = requested_view.world({0, 0});
     if (view.scale() == requested_view.scale() && current.x == requested.x && current.y == requested.y) return;
+    navigation_started_us = esp_timer_get_time();
     view = requested_view;
+    strip_map.project(view);
+    const auto projection_us = esp_timer_get_time() - navigation_started_us;
     refresh_markers(true);
     traffic_view.navigate(view);
-    ESP_LOGI(tag, "Navigation start scale=%.4f", view.scale());
+    ESP_LOGI(tag, "Navigation start scale=%.4f projection_us=%" PRId64, view.scale(), projection_us);
 }
 
 void drag_map(lv_event_t* event) {
@@ -340,7 +348,8 @@ void navigation_buttons(lv_obj_t* terrain) {
                 requested_view.reset();
             } else {
                 constexpr meshmon::Point center{width / 2.0, meshmon::Viewport::height / 2.0};
-                requested_view.zoom(control->action == Action::In ? 1.25 : 0.8, center);
+                constexpr auto step = meshmon::Viewport::zoom_step;
+                requested_view.zoom(control->action == Action::In ? step : 1.0 / step, center);
             }
             view_pending = true;
         };
@@ -386,7 +395,6 @@ void render_traffic(int64_t now, live::Status status) {
     static uint32_t batches = 0, sum_us = 0, max_us = 0;
     static uint32_t last_reports = 0;
     static RenderTiming partial, navigation;
-    static int64_t nav_start = 0;
     const bool navigating = traffic_view.navigating();
     if (traffic_view.advance(now)) {
         measured = {};
@@ -395,10 +403,9 @@ void render_traffic(int64_t now, live::Status status) {
         const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
         measured.lvgl_us = elapsed - measured.spi_us;
         if (navigating) {
-            if (!navigation.batches) nav_start = now;
             navigation.add(measured);
             if (!traffic_view.navigating()) {
-                log_render_timing("Timing navigation", navigation, esp_timer_get_time() / 1000 - nav_start);
+                log_render_timing("Timing navigation", navigation, (esp_timer_get_time() - navigation_started_us) / 1000);
                 navigation = {};
             }
         } else {
@@ -484,7 +491,7 @@ void show(const char* map_status, bool map_ready) {
         lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
             auto* layer = lv_event_get_layer(event);
             const auto geometry_start = esp_timer_get_time();
-            meshmon::draw_base_map(layer, map, view, meshmon::light_base_map);
+            strip_map.draw(layer, meshmon::light_base_map);
             measured.geometry_us += esp_timer_get_time() - geometry_start;
             traffic_view.draw_links(layer);
             for (size_t i = 0; i < markers_used; ++i) {

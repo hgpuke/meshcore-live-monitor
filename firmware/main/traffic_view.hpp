@@ -31,6 +31,7 @@ private:
     static_assert(cols * meshmon::graphics::tile_width == meshmon::Viewport::width);
     static_assert(rows * meshmon::graphics::tile_height == meshmon::Viewport::height);
 
+    void draw_links_in_clip(lv_layer_t* layer) const;
     void damage(const lv_area_t& area);
     void damage(const Stroke& stroke, bool trace);
     std::array<Stroke, 24> traces_{};
