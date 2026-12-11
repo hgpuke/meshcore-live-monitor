@@ -22,6 +22,8 @@ Kontrollera läsbarheten på den fysiska displayen. Läsbarhetstestets skärmbil
 
 Etapp 2 är verifierad på FNK0114S. Vid livetrafik återstod 73 516 byte internt heap, största blocket var 65 536 byte och lägsta heapvärdet 56 928 byte. PSRAM saknas.
 
-Etapp 3 delar avkodning, trafikmotor och spårgrafik med Linux. ESP32:s kö begränsas till fyra meddelanden om högst 1 KiB och hanterar paketrapporter och nodstatus. Trafiken behåller högst 6 händelser samtidigt för rekonstruktion, 24 spår för uttoning och 12 animationer. Uttoningen använder rutor om högst 5 120 byte i stället för en bred ARGB-ritremsa om upp till 30 720 byte. LVGL:s lagerbudget är 6 KiB. Nästa steg är att på kortet följa minnesvärden, omritningstid, tappade meddelanden och spårens uttoning enligt seriell diagnostik och [README](README.md).
+Etapp 3 delar avkodning, trafikmotor och spårgrafik med Linux. ESP32:s kö begränsas till fyra meddelanden om högst 1 KiB och hanterar paketrapporter och nodstatus. Trafiken behåller högst 6 händelser samtidigt för rekonstruktion, 24 spår för uttoning och 12 animationer. Uttoningen använder rutor om högst 5 120 byte i stället för en bred ARGB-ritremsa om upp till 30 720 byte. LVGL:s lagerbudget är 6 KiB. Etapp 3 är verifierad på kortet. Vid trafik uppmättes cirka 58 KiB fritt heap, största block 50 KiB, lägsta fria heap 36,8 KiB och omritningstid 430–500 ms.
+
+Etapp 4 lägger till resistiv touch, landskapskalibrering, panorering, zoom och återställning. Navigeringen målar kartan i band och använder samma ritbuffert. Kontrollera touchprecision vid skärmkanterna, geografisk placering av trafik under navigering och omritningstider på kortet. [README](README.md) beskriver flashning och valfri `touch.cal`.
 
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.

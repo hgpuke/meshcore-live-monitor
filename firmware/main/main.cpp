@@ -2,6 +2,7 @@
 #include "live.hpp"
 #include "memory.hpp"
 #include "traffic_view.hpp"
+#include "touch.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -37,7 +38,8 @@ constexpr auto touch_cs = GPIO_NUM_33, sd_cs = GPIO_NUM_5;
 esp_lcd_panel_io_handle_t lcd;
 SemaphoreHandle_t transfer_done;
 meshmon::MapData map;
-meshmon::Viewport view;
+meshmon::Viewport view, requested_view;
+bool view_pending = false;
 
 constexpr size_t node_limit = 144;
 meshmon::Registry registry{node_limit};
@@ -194,9 +196,9 @@ bool load_nodes() {
     return file && registry.import(file);
 }
 
-void refresh_markers() {
+void refresh_markers(bool reproject = false) {
     static uint64_t revision = 0;
-    if (revision == registry.revision()) return;
+    if (!reproject && revision == registry.revision()) return;
     revision = registry.revision();
     for (const auto& [key, node] : registry.nodes()) {
         if (!node.location) continue;
@@ -207,10 +209,75 @@ void refresh_markers() {
             markers[markers_used++] = {&node, point, node.role};
         } else {
             if (marker->point.x == point.x && marker->point.y == point.y && marker->role == node.role) continue;
-            traffic_view.damage_marker(marker->point);
+            if (!reproject) traffic_view.damage_marker(marker->point);
             *marker = {&node, point, node.role};
         }
-        traffic_view.damage_marker(point);
+        if (!reproject) traffic_view.damage_marker(point);
+    }
+}
+
+void apply_navigation() {
+    if (!view_pending || traffic_view.navigating()) return;
+    view_pending = false;
+    const auto current = view.world({0, 0}), requested = requested_view.world({0, 0});
+    if (view.scale() == requested_view.scale() && current.x == requested.x && current.y == requested.y) return;
+    view = requested_view;
+    refresh_markers(true);
+    traffic_view.navigate(view);
+}
+
+void drag_map(lv_event_t* event) {
+    auto* input = lv_indev_active();
+    if (!input) return;
+    static lv_point_t last{};
+    static bool dragging = false;
+    lv_point_t point{};
+    lv_indev_get_point(input, &point);
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+        last = point;
+        dragging = false;
+        return;
+    }
+    const auto dx = point.x - last.x, dy = point.y - last.y;
+    if (std::abs(dx) + std::abs(dy) < (dragging ? 2 : 5)) return;
+    dragging = true;
+    last = point;
+    requested_view.pan(dx, dy);
+    view_pending = true;
+}
+
+void navigation_buttons(lv_obj_t* terrain) {
+    enum class Action { In, Out, Home };
+    struct Control { const char* label; Action action; };
+    static Control controls[] = {{"+", Action::In}, {"-", Action::Out}, {LV_SYMBOL_HOME, Action::Home}};
+    for (size_t i = 0; i < std::size(controls); ++i) {
+        auto* button = lv_button_create(terrain);
+        lv_obj_remove_style_all(button);
+        lv_obj_set_size(button, 34, 32);
+        lv_obj_set_pos(button, width - 42, 8 + i * 36);
+        lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(button, lv_color_hex(0xf4f7f8), 0);
+        lv_obj_set_style_bg_color(button, lv_color_hex(0xd4e5f3), LV_STATE_PRESSED);
+        lv_obj_set_style_radius(button, 5, 0);
+        lv_obj_set_style_border_width(button, 1, 0);
+        lv_obj_set_style_border_color(button, lv_color_hex(0x9babb0), 0);
+        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
+        auto* label = lv_label_create(button);
+        lv_label_set_text_static(label, controls[i].label);
+        lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
+        lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
+        lv_obj_center(label);
+        lv_obj_add_event_cb(button, [](lv_event_t* event) {
+            const auto* control = static_cast<const Control*>(lv_event_get_user_data(event));
+            if (control->action == Action::Home) {
+                requested_view.reset();
+            } else {
+                constexpr meshmon::Point center{width / 2.0, meshmon::Viewport::height / 2.0};
+                requested_view.zoom(control->action == Action::In ? 1.25 : 0.8, center);
+            }
+            view_pending = true;
+        }, LV_EVENT_CLICKED, &controls[i]);
     }
 }
 
@@ -283,6 +350,25 @@ std::string screen_name(const std::string& name) {
     return result;
 }
 
+void draw_places(lv_layer_t* layer) {
+    const auto& clip = layer->_clip_area;
+    lv_draw_label_dsc_t label;
+    lv_draw_label_dsc_init(&label);
+    label.color = lv_color_hex(0x192c35);
+    for (const auto& place : map.places) {
+        if (place.tier >= 2) continue;
+        const auto p = meshmon::map_screen_point(map, view, place.point);
+        const int x = std::lround(p.x) + 3, y = std::lround(p.y) - 8;
+        if (x < 0 || x > clip.x2 || y < 0 || y > clip.y2 || y + label.font->line_height < clip.y1) continue;
+        lv_point_t size{};
+        lv_text_get_size(&size, place.name.c_str(), label.font, 0, 0, width, LV_TEXT_FLAG_EXPAND);
+        if (x + size.x >= width || x + size.x < clip.x1 || y + size.y >= meshmon::Viewport::height) continue;
+        const lv_area_t area{x, y, x + size.x - 1, y + size.y - 1};
+        label.text = place.name.c_str();
+        lv_draw_label(layer, &label, &area);
+    }
+}
+
 void show(const char* map_status, bool map_ready) {
     auto* screen = lv_screen_active();
     lv_obj_set_style_bg_color(screen, lv_color_hex(0xf4f7f8), 0);
@@ -291,6 +377,13 @@ void show(const char* map_status, bool map_ready) {
         lv_obj_remove_style_all(terrain);
         lv_obj_set_size(terrain, width, meshmon::Viewport::height);
         lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(terrain, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(terrain, LV_OBJ_FLAG_PRESS_LOCK);
+        lv_obj_add_event_cb(terrain, drag_map, LV_EVENT_PRESSED, nullptr);
+        lv_obj_add_event_cb(terrain, drag_map, LV_EVENT_PRESSING, nullptr);
+        for (auto& place : map.places) {
+            if (place.tier < 2) place.name = screen_name(place.name);
+        }
         refresh_markers();
         traffic_view.attach(terrain);
         lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
@@ -301,21 +394,9 @@ void show(const char* map_status, bool map_ready) {
                 meshmon::draw_map_node(layer, markers[i].point, markers[i].role, meshmon::light_nodes);
             }
             traffic_view.draw_pulses(layer);
+            draw_places(layer);
         }, LV_EVENT_DRAW_MAIN, nullptr);
-
-        for (const auto& place : map.places) {
-            if (place.tier >= 2) continue;
-            const auto p = meshmon::map_screen_point(map, view, place.point);
-            const int x = std::lround(p.x) + 3, y = std::lround(p.y) - 8;
-            const auto name = screen_name(place.name);
-            lv_point_t size{};
-            lv_text_get_size(&size, name.c_str(), LV_FONT_DEFAULT, 0, 0, width, LV_TEXT_FLAG_EXPAND);
-            if (x < 0 || x + size.x >= width || y < 0 || y + size.y >= meshmon::Viewport::height) continue;
-            auto* label = lv_label_create(terrain);
-            lv_label_set_text(label, name.c_str());
-            lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
-            lv_obj_set_pos(label, x, y);
-        }
+        navigation_buttons(terrain);
     }
     auto* attribution = lv_label_create(screen);
     lv_label_set_text_static(attribution, map_status);
@@ -376,8 +457,12 @@ extern "C" void app_main() {
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
 
+    init_touch(lcd_host, touch_cs);
+    memory("touch");
     live::start();
     while (true) {
+        lv_timer_handler();
+        apply_navigation();
         const auto status = live::poll();
         live::drain(traffic);
         const auto now = esp_timer_get_time() / 1000;
@@ -385,7 +470,7 @@ extern "C" void app_main() {
         refresh_markers();
         update_status(status, traffic.stats().events);
         render_traffic(now, status);
-        lv_timer_handler();
-        delay_ms(20);
+        if (traffic_view.navigating() || view_pending) vTaskDelay(1);
+        else delay_ms(20);
     }
 }

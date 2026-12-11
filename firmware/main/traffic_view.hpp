@@ -9,6 +9,8 @@ class TrafficView {
 public:
     void attach(lv_obj_t* object) { object_ = object; }
     void on_link(const meshmon::Link& link, const meshmon::Viewport& view, int64_t now);
+    void navigate(const meshmon::Viewport& view);
+    bool navigating() const { return nav_cursor_ < cols * rows; }
     void damage_marker(meshmon::Point point);
     bool advance(int64_t now);
     void draw_links(lv_layer_t* layer) const;
@@ -18,7 +20,7 @@ private:
     struct Stroke {
         const meshmon::Node* from = nullptr;
         const meshmon::Node* to = nullptr;
-        meshmon::Point a{}, b{};
+        meshmon::Point world_a{}, world_b{}, a{}, b{};
         uint64_t event = 0;
         int64_t start = 0;
         meshmon::Evidence evidence{};
@@ -37,4 +39,5 @@ private:
     lv_obj_t* object_ = nullptr;
     int64_t now_ = 0;
     size_t cursor_ = 0;
+    size_t nav_cursor_ = cols * rows;
 };

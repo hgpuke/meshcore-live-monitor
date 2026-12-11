@@ -86,6 +86,20 @@ void TrafficView::damage(const Stroke& stroke, bool trace) {
     }
 }
 
+void TrafficView::navigate(const Viewport& view) {
+    const auto project = [&](auto& strokes) {
+        for (auto& stroke : strokes) {
+            if (!stroke.from) continue;
+            stroke.a = view.screen(stroke.world_a);
+            stroke.b = view.screen(stroke.world_b);
+        }
+    };
+    project(traces_);
+    project(trails_);
+    dirty_.reset();
+    nav_cursor_ = 0;
+}
+
 void TrafficView::damage_marker(Point point) { damage(point_area(point, 5)); }
 
 void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
@@ -111,8 +125,9 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
         return;
     }
     if (!link.from->location || !link.to->location) return;
-    const Stroke stroke{link.from, link.to, view.screen(web_mercator(*link.from->location)),
-                        view.screen(web_mercator(*link.to->location)), link.event, now, link.evidence};
+    const auto from = web_mercator(*link.from->location), to = web_mercator(*link.to->location);
+    const Stroke stroke{link.from, link.to, from, to, view.screen(from), view.screen(to),
+                        link.event, now, link.evidence};
     if (link.evidence != Evidence::Remaining) {
         if (link.change == Change::Added || trace == traces_.end()) {
             auto& target = trace == traces_.end() ? oldest_slot(traces_) : *trace;
@@ -167,6 +182,21 @@ bool TrafficView::advance(int64_t now) {
         if (expired) trail = {};
     }
     now_ = now;
+
+    if (navigating()) {
+        // Paint two adjacent tiles at a time for navigation. Each trace's
+        // temporary layer still uses the original 80 x 16 pixel tiles.
+        for (int band = 0; band < 2 && navigating(); ++band) {
+            auto area = tile_area(nav_cursor_);
+            dirty_.reset(nav_cursor_++);
+            if (nav_cursor_ % cols != 0) {
+                area.x2 = tile_area(nav_cursor_).x2;
+                dirty_.reset(nav_cursor_++);
+            }
+            lv_obj_invalidate_area(object_, &area);
+        }
+        return true;
+    }
 
     int submitted = 0;
     for (size_t i = 0; dirty_.any() && i < dirty_.size() && submitted < 4; ++i) {

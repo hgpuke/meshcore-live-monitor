@@ -39,8 +39,10 @@ Sätt i ett FAT-formaterat microSD-kort med `lpi.lpm`, `nodes-lpi.json` och `wif
 Aktivera ESP-IDF 6.1 och kör från projektroten. CMake återanvänder LVGL 9.5.0 och JSON 3.11.2 från `deps/` eller hämtar dem. ESP-IDF:s komponenthanterare installerar ESP-MQTT 1.1.0 och libsodium 1.0.22~1.
 
 ```bash
-idf.py -C firmware -B "$PWD/build-fnk0114s-etapp3" build
-idf.py -C firmware -B "$PWD/build-fnk0114s-etapp3" -p /dev/ttyUSB0 flash monitor
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp4" build
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp4" -p /dev/ttyUSB0 flash monitor
 ```
+
+Dra kartan med fingret. **+** och **−** ändrar zoom, och husknappen återställer regionvyn. Vid behov kan kortets egna kalibreringsvärden anges i `touch.cal` i SD-kortets rot. Skriv de fem heltalen från Freenoves kalibreringsskiss med `setRotation(1)`, separerade med mellanslag. [Freenoves touchkalibrering](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/11_TFT_Touch_Calibration.html)
 
 Byt port vid behov. Vid 115200 baud visar `meshmon` ledigt internt heap, största lediga interna block och lägsta interna heap i byte. Under trafik loggas mottagna rapporter, pakethändelser, länkantal, tappade meddelanden, tid per partiell omritning och skickade kartpixlar. Avsluta monitorn med **Ctrl+]**. [Freenoves pinout](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/Preface.html#gpio-pinout-table) och [kortets TFT_eSPI-konfiguration](https://github.com/Freenove/Freenove_ESP32_Display/tree/main/Libraries/FNK0114S_4.0inch_ST7796) ligger till grund för SPI-anslutningarna.
