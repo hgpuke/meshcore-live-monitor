@@ -17,7 +17,7 @@ from shapely.ops import polygonize
 from make_map import WORLD, mercator
 
 ENDPOINT = "https://ovp.dresel.systems/api/interpreter"
-BBOX = (15.32, 58.28, 15.97, 58.59)
+BBOX = (15.10, 58.27, 16.07, 58.57)
 PLACE_RANK = {name: rank for rank, name in enumerate(
     ("city", "town", "village", "suburb", "quarter", "neighbourhood", "hamlet"))}
 ROAD_RANK = {name: rank for rank, name in enumerate(
@@ -40,6 +40,9 @@ def query(bounds):
   way["leisure"~"^(park|nature_reserve|recreation_ground)$"];
   relation["type"="multipolygon"]["leisure"~"^(park|nature_reserve|recreation_ground)$"];
   way["landuse"="recreation_ground"];
+  way["place"~"^(suburb|quarter|neighbourhood)$"]["name"];
+  relation["place"~"^(suburb|quarter|neighbourhood)$"]["name"];
+  nwr["boundary"="place"]["place"~"^(suburb|quarter|neighbourhood)$"]["name"];
 );
 out geom;
 """
@@ -67,6 +70,8 @@ def way_coords(element):
 
 
 def area_kind(tags):
+    if tags.get("place") in {"suburb", "quarter", "neighbourhood"} and tags.get("name"):
+        return "districts"
     if tags.get("natural") == "water" or tags.get("waterway") == "riverbank":
         return "water"
     if tags.get("leisure") in GREEN or tags.get("landuse") == "recreation_ground":
@@ -76,6 +81,16 @@ def area_kind(tags):
 
 def extract(elements, limits, metres):
     areas = defaultdict(list)
+    district_edges = []
+
+    def store_area(category, geometry):
+        for p in parts(make_valid(geometry), "Polygon"):
+            if category == "districts":
+                # Clip the boundary itself so the extract edge never becomes a border.
+                district_edges.extend(parts(p.boundary.intersection(limits), "LineString"))
+            else:
+                areas[category].extend(parts(p.intersection(limits), "Polygon"))
+
     member_ids = set()
     for element in elements:
         if element["type"] != "relation":
@@ -91,7 +106,7 @@ def extract(elements, limits, metres):
         outer = union_all(list(polygonize(rings["outer"])))
         if not outer.is_empty:
             inner = union_all(list(polygonize(rings["inner"])))
-            areas[category].extend(parts(make_valid(outer.difference(inner)).intersection(limits), "Polygon"))
+            store_area(category, outer.difference(inner))
             member_ids.update(m["ref"] for m in element["members"] if m["type"] == "way")
 
     lines = defaultdict(list)
@@ -113,7 +128,7 @@ def extract(elements, limits, metres):
             continue
         category = area_kind(tags)
         if category and len(points) >= 4 and points[0] == points[-1] and element["id"] not in member_ids:
-            areas[category].extend(parts(make_valid(Polygon(points)).intersection(limits), "Polygon"))
+            store_area(category, Polygon(points))
         road = tags.get("highway")
         waterway = tags.get("waterway")
         if road in ROAD_RANK:
@@ -132,7 +147,7 @@ def extract(elements, limits, metres):
         lines[key].extend(parts(LineString(points).intersection(limits), "LineString"))
 
     roads, rails, streams = [], [], []
-    for (kind, _), group in sorted(lines.items()):
+    for (kind, name), group in sorted(lines.items()):
         for line in parts(line_merge(MultiLineString(group)), "LineString"):
             if kind in ROAD_RANK:
                 if line.length * metres >= (500 if kind == "tertiary" else 140):
@@ -141,7 +156,7 @@ def extract(elements, limits, metres):
                 if line.length * metres >= 180:
                     rails.append(line)
             elif line.length * metres >= (800 if kind == "stream" else 150):
-                streams.append((kind, line))
+                streams.append((kind, name, line))
 
     water = union_all([p for p in areas["water"] if p.area * metres**2 >= 5500])
     parks = union_all([p for p in areas["parks"] if p.area * metres**2 >= 35000])
@@ -154,7 +169,7 @@ def extract(elements, limits, metres):
         names.append((rank, name, x, y))
         if len(names) == 44:
             break
-    return parks, water, streams, roads, rails, names
+    return parks, water, streams, roads, rails, district_edges, names
 
 
 def triangles(geometry, tolerance):
@@ -187,25 +202,30 @@ def bounded(items, convert, limit):
     return sorted(result)
 
 
-def layers_for(data, limits, budget):
-    parks, water, streams, roads, rails, _ = data
+def layers_for(data, limits, budget, focus):
+    parks, water, streams, roads, rails, districts, _ = data
     center = limits.centroid
     # Prefer large features and keep nearby urban parks and principal streets visible.
     parks = sorted(parts(parks, "Polygon"), key=lambda p: p.area / (1 + p.distance(center) / 300)**2,
                    reverse=True)
     water = sorted(parts(water, "Polygon"), key=lambda p: p.area, reverse=True)
-    streams.sort(key=lambda item: (("river", "canal", "stream").index(item[0]), -item[1].length))
+    streams.sort(key=lambda item: (("river", "canal", "stream").index(item[0]), -item[2].length))
     rails.sort(key=lambda line: line.length, reverse=True)
 
     for tolerance in (4, 6, 8, 11, 15, 20):
         green = bounded(parks, lambda p: triangles(p, tolerance), budget // 28)
         wet = bounded(water, lambda p: triangles(p, tolerance), budget // 11)
-        # Detail sheets use a degenerate triangle as a line record
-        # (a,b,b). The regional LPM2 schema and its interpretation stay intact.
-        channels = bounded((line for _, line in streams), lambda line: segments([line], tolerance),
-                           budget // 26)
+        # Preserve the named waterways as complete lines before filling the remaining quota.
+        focused = segments((line for _, name, line in streams if name.casefold() in focus), tolerance)
+        quota = max(budget // 23, len(focused))
+        if quota > budget // 12:
+            continue
+        channels = set(focused)
+        channels.update(bounded((line for _, name, line in streams if name.casefold() not in focus),
+                               lambda line: segments([line], tolerance), quota - len(focused)))
+        borders = bounded(districts, lambda line: segments([line], 2), budget // 35)
         rail = bounded(rails, lambda line: segments([line], tolerance), budget // 20)
-        remaining = (budget - 3 * (len(green) + len(wet) + len(channels)) - 2*len(rail)) // 2
+        remaining = (budget - 3 * (len(green) + len(wet) + len(channels) + len(borders)) - 2*len(rail)) // 2
 
         major = set()
         for ranks, share in (({0, 1, 2}, 45), ({3}, 34), ({4}, 21)):
@@ -215,7 +235,9 @@ def layers_for(data, limits, budget):
                             reverse=True)
             major.update(bounded(ranked, lambda line: segments([line], tolerance), quota))
         if green and wet and channels and rail and major:
-            layers = [green, wet, [(a, b, b) for a, b in channels], rail, sorted(major)]
+            # Degenerate LPM2 triangles encode waterways (a,b,b) and district borders (a,a,b).
+            overlay = [(a, b, b) for a, b in sorted(channels)] + [(a, a, b) for a, b in borders]
+            layers = [green, wet, overlay, rail, sorted(major)]
             refs = sum(len(shape) for layer in layers for shape in layer)
             return layers, tolerance, refs
     raise ValueError(f"Geometry exceeds the {budget}-point budget; choose a different area or budget")
@@ -228,8 +250,9 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("sdcard/maps"))
     parser.add_argument("--endpoint", default=ENDPOINT)
     parser.add_argument("--overpass-json", type=Path, help="Reuse a response from the same bounding box")
-    parser.add_argument("--min-scale", type=float, default=0.28)
-    parser.add_argument("--max-scale", type=float, default=0.46)
+    parser.add_argument("--min-scale", type=float, default=0.185)
+    parser.add_argument("--max-scale", type=float, default=0.96)
+    parser.add_argument("--waterway", action="append", help="Prioritize a named river or canal (repeatable)")
     parser.add_argument("--point-budget", type=int, default=1450)
     args = parser.parse_args()
     w, s, e, n = args.bbox
@@ -237,7 +260,7 @@ def main():
         parser.error("Use a bounded local geographic area")
     if not re.fullmatch(r"[a-z0-9_-]{1,48}", args.name) or args.name == "lpi":
         parser.error("Use a detail name made of lowercase letters, digits, hyphens or underscores")
-    if not (0 < args.min_scale <= args.max_scale <= 0.46 and 0 < args.point_budget <= 10000):
+    if not (0 < args.min_scale <= args.max_scale <= 0.96 and 0 < args.point_budget <= 10000):
         parser.error("Invalid scale range or point budget")
     raw = json.loads(args.overpass_json.read_bytes()) if args.overpass_json else fetch(args.bbox, args.endpoint)
     if raw.get("remark") or not raw.get("elements"):
@@ -247,7 +270,8 @@ def main():
     limits = box(west, north, east, south)
     metres = math.cos(math.radians((s+n)/2)) * (40075016.686 / WORLD)
     data = extract(raw["elements"], limits, metres)
-    layers, tolerance, refs = layers_for(data, limits, args.point_budget)
+    focus = args.waterway if args.waterway is not None else (["Stångån", "Kinda kanal"] if args.name == "linkoping" else [])
+    layers, tolerance, refs = layers_for(data, limits, args.point_budget, {name.casefold() for name in focus})
     output = args.output
     output.mkdir(parents=True, exist_ok=True)
     file = args.name + ".lpm"
@@ -279,6 +303,7 @@ def main():
         "https://opendatacommons.org/licenses/odbl/1-0/\n"
         "Source snapshot dates are recorded in manifest.json.\n"
         "The derived database is the accompanying LPM2 file.\n"
+        "Boundary lines come from actual OSM suburb, quarter or neighbourhood areas.\n"
     )
     unique = len({p for layer in layers for shape in layer for p in shape})
     geometry_ram = refs * 2 + unique * 8
@@ -286,7 +311,7 @@ def main():
           f"{unique} vertices, {len(labels)} places, tolerance {tolerance}, "
           f"indexed geometry incl. projection cache {geometry_ram} B, "
           f"load headroom {refs*18+len(labels)*128+12288} B")
-    print("Shapes (parks, water, waterways, rail, roads):", [len(g) for g in layers])
+    print("Shapes (parks, water, waterways/borders, rail, roads):", [len(g) for g in layers])
 
 
 if __name__ == "__main__":

@@ -468,10 +468,11 @@ void render_traffic(int64_t now, live::Status status) {
         last_log = now;
         last_reports = status.reports;
         ESP_LOGI(tag, "Traffic: reports=%" PRIu32 " events=%" PRIu64 " links=%" PRIu64
-                 " rejected=%" PRIu64 " dropped=%" PRIu32 " nodes=%zu redraws=%" PRIu32
+                 " rejected=%" PRIu64 " route_capacity_drops=%" PRIu64 " dropped=%" PRIu32
+                 " nodes=%zu redraws=%" PRIu32
                  " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
                  status.reports, traffic.stats().events, traffic.stats().links, traffic.stats().rejected,
-                 status.dropped, registry.nodes().size(), batches, batches ? sum_us / batches : 0,
+                 traffic.stats().link_capacity_drops, status.dropped, registry.nodes().size(), batches, batches ? sum_us / batches : 0,
                  max_us, map_pixels_sent);
         memory("live traffic");
         batches = sum_us = max_us = map_pixels_sent = 0;

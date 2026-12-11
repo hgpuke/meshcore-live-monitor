@@ -85,6 +85,8 @@ bool StripMap::load(MapData& map, bool detail) {
     detail_ = detail;
     west_ = map.west;
     north_ = map.north;
+    width_ = map.width;
+    height_ = map.height;
     vertices_.reserve(points.size());
     for (const auto point : points) vertices_.push_back({point, {}});
     index_shapes(map.fill, fill_, points);
@@ -96,14 +98,14 @@ void StripMap::project(const Viewport& view) {
     const auto origin = view.screen({double(west_), double(north_)});
     const double scale = view.scale();
     minor_roads_ = scale >= 0.1;
-    const auto pixel = [](double value) {
-        // At supported scales, a 16-bit LPM2 map that touches the viewport
-        // fits within this signed screen range. Far-off maps are clipped.
-        return static_cast<int16_t>(std::lround(std::clamp(value, double(INT16_MIN), double(INT16_MAX))));
-    };
+    static_assert(UINT16_MAX * Viewport::max_scale / 2 + 1 <= INT16_MAX);
+    // Keep the 16-bit cache centered on the sheet; its screen offset may be
+    // larger than int16_t when the viewport is zoomed in or far from the sheet.
+    offset_x_ = std::lround(origin.x + width_ * scale / 2);
+    offset_y_ = std::lround(origin.y + height_ * scale / 2);
     for (auto& vertex : vertices_) {
-        vertex.screen = {pixel(origin.x + vertex.source.x * scale),
-                         pixel(origin.y + vertex.source.y * scale)};
+        vertex.screen = {static_cast<int16_t>(std::lround(origin.x + vertex.source.x * scale) - offset_x_),
+                         static_cast<int16_t>(std::lround(origin.y + vertex.source.y * scale) - offset_y_)};
     }
 }
 
@@ -125,11 +127,16 @@ void StripMap::fill_strip(lv_layer_t* layer, const lv_area_t& clip, const BaseMa
     const auto background = detail_ ? land : water;
     for (int y = clip.y1; y <= clip.y2; ++y) span(y, clip.x1, clip.x2, background);
     const uint16_t colors[]{detail_ ? lv_color_to_u16(lv_color_hex(palette.park)) : land, water, land};
+    const lv_area_t local_clip{clip.x1 - offset_x_, clip.y1 - offset_y_,
+                               clip.x2 - offset_x_, clip.y2 - offset_y_};
+    const auto local_span = [&](int y, int lo, int hi, uint16_t color) {
+        span(y + offset_y_, lo + offset_x_, hi + offset_x_, color);
+    };
     for (size_t group = 0; group < fill_.size(); ++group) {
         for (const auto& shape : fill_[group]) {
-            if (detail_ && group == 2 && shape[1] == shape[2]) continue;
+            if (detail_ && group == 2 && (shape[0] == shape[1] || shape[1] == shape[2])) continue;
             fill_triangle(vertices_[shape[0]].screen, vertices_[shape[1]].screen, vertices_[shape[2]].screen,
-                          clip, span, colors[group]);
+                          local_clip, local_span, colors[group]);
         }
     }
 }
@@ -142,15 +149,18 @@ void StripMap::draw(lv_layer_t* layer, const BaseMapPalette& palette) const {
     if (clip.x1 > clip.x2 || clip.y1 > clip.y2) return;
     fill_strip(layer, clip, palette);
 
-    const auto draw_segment = [&](uint16_t from, uint16_t to, uint32_t color) {
+    const auto draw_segment = [&](uint16_t from, uint16_t to, uint32_t color, int width = 1) {
         const auto a = vertices_[from].screen, b = vertices_[to].screen;
-        if (std::min(a.x, b.x) > clip.x2 + 1 || std::max(a.x, b.x) < clip.x1 - 1 ||
-            std::min(a.y, b.y) > clip.y2 + 1 || std::max(a.y, b.y) < clip.y1 - 1) return;
-        graphics::line(layer, {double(a.x), double(a.y)}, {double(b.x), double(b.y)}, color);
+        const int ax = a.x + offset_x_, ay = a.y + offset_y_;
+        const int bx = b.x + offset_x_, by = b.y + offset_y_;
+        if (std::min(ax, bx) > clip.x2 + width || std::max(ax, bx) < clip.x1 - width ||
+            std::min(ay, by) > clip.y2 + width || std::max(ay, by) < clip.y1 - width) return;
+        graphics::line(layer, {double(ax), double(ay)}, {double(bx), double(by)}, color, width);
     };
     if (detail_) {
-        for (const auto& waterway : fill_[2]) {
-            if (waterway[1] == waterway[2]) draw_segment(waterway[0], waterway[1], palette.water);
+        for (const auto& edge : fill_[2]) {
+            if (edge[0] == edge[1]) draw_segment(edge[0], edge[2], palette.district);
+            else if (edge[1] == edge[2]) draw_segment(edge[0], edge[1], palette.waterway, 2);
         }
     }
     const uint32_t colors[]{detail_ ? palette.rail : palette.minor_road, palette.major_road};

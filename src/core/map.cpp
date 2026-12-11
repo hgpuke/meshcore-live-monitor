@@ -99,7 +99,7 @@ void Viewport::reset() {
 
 void Viewport::zoom(double factor, Point anchor) {
     const auto before = world(anchor);
-    scale_ = std::clamp(scale_ * factor, 0.046, 0.46);
+    scale_ = std::clamp(scale_ * factor, 0.046, max_scale);
     const auto after = world(anchor);
     center_.x += before.x - after.x;
     center_.y += before.y - after.y;

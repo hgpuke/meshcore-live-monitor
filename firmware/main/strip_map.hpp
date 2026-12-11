@@ -17,6 +17,8 @@ private:
     void fill_strip(lv_layer_t* layer, const lv_area_t& clip, const meshmon::BaseMapPalette& palette) const;
 
     uint32_t west_ = 0, north_ = 0;
+    uint16_t width_ = 0, height_ = 0;
+    int32_t offset_x_ = 0, offset_y_ = 0;
     bool minor_roads_ = false, detail_ = false;
     std::vector<Vertex> vertices_;
     std::array<std::vector<std::array<uint16_t, 3>>, 3> fill_;

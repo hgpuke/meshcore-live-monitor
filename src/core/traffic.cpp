@@ -103,7 +103,16 @@ void Traffic::refresh(Event& event) {
         const Pair pair{from, to};
         const auto it = claims.find(pair);
         if (it == claims.end()) {
-            if (claims.size() < limits_.links) claims.emplace(pair, Claim{evidence, static_cast<uint8_t>(order)});
+            if (claims.size() >= limits_.links) {
+                ++stats_.link_capacity_drops;
+                if (evidence == Evidence::Remaining) return;
+                const auto plan = std::find_if(claims.begin(), claims.end(), [](const auto& entry) {
+                    return entry.second.evidence == Evidence::Remaining;
+                });
+                if (plan == claims.end()) return;
+                claims.erase(plan);
+            }
+            claims.emplace(pair, Claim{evidence, static_cast<uint8_t>(order)});
         } else if (evidence > it->second.evidence) {
             it->second = {evidence, static_cast<uint8_t>(order)};
         }
@@ -231,19 +240,22 @@ void Traffic::refresh(Event& event) {
     for (const auto& [pair, claim] : claims) {
         const auto existing = event.current.find(pair);
         if (existing != event.current.end() && existing->second.evidence == claim.evidence) continue;
-        auto delivered = event.delivered.find(pair);
-        if (delivered == event.delivered.end()) {
-            if (event.delivered.size() >= limits_.links) continue;
-            delivered = event.delivered.emplace(pair, Claim{Evidence::Remaining, 0}).first;
+        if (claim.evidence == Evidence::Remaining) {
+            listener_({event.id, pair.first, pair.second, event.packet.type, claim.evidence, claim.order,
+                       existing == event.current.end() ? Change::Added : Change::Updated});
+            continue;
         }
-        const bool observed = claim.evidence != Evidence::Remaining && delivered->second.evidence == Evidence::Remaining;
-        const auto change = observed || (claim.evidence == Evidence::Remaining && existing == event.current.end())
-            ? Change::Added : Change::Updated;
+        const bool observed = event.delivered.find(pair) == event.delivered.end();
         if (observed) {
+            if (event.delivered.size() >= limits_.links) {
+                ++stats_.link_capacity_drops;
+                continue;
+            }
+            event.delivered.emplace(pair, claim);
             ++stats_.links;
-            delivered->second.evidence = claim.evidence;
         }
-        listener_({event.id, pair.first, pair.second, event.packet.type, claim.evidence, claim.order, change});
+        listener_({event.id, pair.first, pair.second, event.packet.type, claim.evidence, claim.order,
+                   observed ? Change::Added : Change::Updated});
     }
     event.current = std::move(claims);
 }

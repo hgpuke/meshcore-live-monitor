@@ -38,7 +38,7 @@ Point web_mercator(Position position);
 class Viewport {
 public:
     static constexpr int width = 480, height = 288;
-    static constexpr double zoom_step = 1.5;
+    static constexpr double zoom_step = 1.5, max_scale = 0.96;
     Viewport() { reset(); }
     void reset();
     void zoom(double factor, Point screen);

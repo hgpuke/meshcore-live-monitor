@@ -52,7 +52,7 @@ void DetailMaps::read_manifest() {
             const auto east = bounds[2].get<double>(), north = bounds[3].get<double>();
             const auto min = number_field(item, "min_scale"), max = number_field(item, "max_scale");
             if (!(west >= -180 && west < east && east <= 180 && south >= -85 && south < north && north <= 85 &&
-                  min > 0 && min <= max && max <= 0.46)) continue;
+                  min > 0 && min <= max && max <= Viewport::max_scale)) continue;
             const auto nw = web_mercator({north, west}), se = web_mercator({south, east});
             entries_.push_back({name, nw.x, nw.y, se.x, se.y, min, max});
         }

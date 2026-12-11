@@ -60,7 +60,9 @@ Ladda upp alla tre filerna från `sdcard/maps/` till **maps/** i SD-underhållet
 För ytterligare orter behöver kartgeneratorn Python och Shapely 2.1.2. Ange namn och avgränsning i ordningen väst, syd, öst, nord. Generatorn uppdaterar manifestet i den valda katalogen.
 
 ```bash
-python3 tools/make_osm_map.py --name linkoping --bbox 15.32 58.28 15.97 58.59 --output sdcard/maps
+python3 tools/make_osm_map.py --name linkoping --bbox 15.10 58.27 16.07 58.57 --output sdcard/maps
 ```
 
-Använd `--overpass-json FIL` för att bygga om från ett sparat utdrag för samma område. Detaljpaketet använder LPM2 med grönområden i första fyllnadslagret, vatten i andra, vattendrag som linjeposter i tredje och järnvägar i första linjelagret. [OpenStreetMap och ODbL](https://www.openstreetmap.org/copyright)
+Använd `--overpass-json FIL` för att bygga om från ett sparat utdrag för samma område. Detaljpaketet använder LPM2 med grönområden i första fyllnadslagret, vatten i andra, vattendrag och områdesgränser som linjeposter i tredje och järnvägar i första linjelagret. [OpenStreetMap och ODbL](https://www.openstreetmap.org/copyright)
+
+Linköpingskartan innehåller de verifierbara OSM-gränserna för Torvinge och Östra Malmskogen industriområden. Kommunens översiktsplanelager är en separat datakälla. Någon öppen licens för en komplett kommunal stadsdelsindelning kunde inte verifieras. [Kommunens lager](https://kartor.linkoping.se/arcgis/rest/services/lkkarta/lkkarta_sde_herbert_p/FeatureServer/119)

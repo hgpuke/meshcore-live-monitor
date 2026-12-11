@@ -28,6 +28,7 @@ struct TrafficStats {
     uint64_t events = 0;
     uint64_t links = 0;
     uint64_t ambiguous_events = 0;
+    uint64_t link_capacity_drops = 0;
 };
 
 class Traffic {

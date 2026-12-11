@@ -1,5 +1,6 @@
 #include "traffic_view.hpp"
 #include "presentation/base_map.hpp"
+#include "memory.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,14 +25,6 @@ bool overlaps(const lv_area_t& a, const lv_area_t& b) {
     return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
 }
 
-template<class Array>
-auto& oldest_slot(Array& entries) {
-    auto free = std::find_if(entries.begin(), entries.end(), [](const auto& entry) { return !entry.from; });
-    if (free != entries.end()) return *free;
-    return *std::min_element(entries.begin(), entries.end(),
-                             [](const auto& a, const auto& b) { return a.start < b.start; });
-}
-
 template<class Stroke>
 bool touches(const Stroke& stroke, const lv_area_t& area, bool trace) {
     lv_area_t ring;
@@ -39,22 +32,18 @@ bool touches(const Stroke& stroke, const lv_area_t& area, bool trace) {
     return line_intersects(stroke.a, stroke.b, area, 7);
 }
 
-template<size_t limit, class Array, class Filter, class Draw>
-void draw_recent(const Array& entries, Filter include, Draw draw) {
+template<class Array, class Filter, class Draw>
+void draw_in_order(const Array& entries, Filter include, Draw draw) {
     std::array<const typename Array::value_type*, std::tuple_size_v<Array>> visible{};
     size_t count = 0;
     for (const auto& entry : entries) {
         if (entry.from && include(entry)) visible[count++] = &entry;
     }
-    const size_t selected = std::min(count, limit);
-    std::partial_sort(visible.begin(), visible.begin() + selected, visible.begin() + count,
-                      [](const auto* a, const auto* b) { return a->start > b->start; });
-    // Compose weaker claims first, oldest first within each evidence level.
-    for (const auto kind : {Evidence::Remaining, Evidence::Inferred, Evidence::Verified}) {
-        for (size_t i = selected; i > 0; --i) {
-            if (visible[i - 1]->evidence == kind) draw(*visible[i - 1]);
-        }
-    }
+    std::sort(visible.begin(), visible.begin() + count, [](const auto* a, const auto* b) {
+        if (a->evidence != b->evidence) return a->evidence < b->evidence;
+        return a->start < b->start;
+    });
+    for (size_t i = 0; i < count; ++i) draw(*visible[i]);
 }
 
 void dot(lv_layer_t* layer, Point point, int radius, uint32_t color) {
@@ -66,6 +55,12 @@ void dot(lv_layer_t* layer, Point point, int radius, uint32_t color) {
     lv_draw_rect(layer, &dsc, &area);
 }
 } // namespace
+
+void TrafficView::attach(lv_obj_t* object) {
+    object_ = object;
+    ESP_LOGI(tag, "Traffic slots: %zu traces, %zu animations, %zu B per entry",
+             traces_.size(), trails_.size(), sizeof(Stroke));
+}
 
 void TrafficView::damage(const lv_area_t& area) {
     if (!object_) return;
@@ -90,8 +85,8 @@ void TrafficView::navigate(const Viewport& view) {
     const auto project = [&](auto& strokes) {
         for (auto& stroke : strokes) {
             if (!stroke.from) continue;
-            stroke.a = view.screen(stroke.world_a);
-            stroke.b = view.screen(stroke.world_b);
+            stroke.a = CachedPoint::from(view.screen(stroke.world_a));
+            stroke.b = CachedPoint::from(view.screen(stroke.world_b));
         }
     };
     project(traces_);
@@ -115,6 +110,8 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
         if (trace != traces_.end() && same(*trace)) {
             damage(*trace, true);
             *trace = {};
+            ESP_LOGI(tag, "Trace withdrawn: route revised, event=%llu",
+                     static_cast<unsigned long long>(link.event));
         }
     }
     if (link.change == Change::Removed) {
@@ -126,24 +123,44 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
     }
     if (!link.from->location || !link.to->location) return;
     const auto from = web_mercator(*link.from->location), to = web_mercator(*link.to->location);
-    const Stroke stroke{link.from, link.to, from, to, view.screen(from), view.screen(to),
+    const Stroke stroke{link.from, link.to, CachedPoint::from(from), CachedPoint::from(to),
+                        CachedPoint::from(view.screen(from)), CachedPoint::from(view.screen(to)),
                         link.event, now, link.evidence};
     if (link.evidence != Evidence::Remaining) {
         if (link.change == Change::Added || trace == traces_.end()) {
-            auto& target = trace == traces_.end() ? oldest_slot(traces_) : *trace;
-            damage(target, true);
-            target = stroke;
-            damage(target, true);
+            if (trace == traces_.end()) {
+                trace = std::find_if(traces_.begin(), traces_.end(), [&](const Stroke& slot) {
+                    return !slot.from || now - slot.start >= trace_lifetime_ms;
+                });
+            }
+            if (trace == traces_.end()) {
+                ESP_LOGW(tag, "Trace rejected: %zu slots busy, event=%llu",
+                         traces_.size(), static_cast<unsigned long long>(link.event));
+            } else {
+                damage(*trace, true);
+                *trace = stroke;
+                damage(*trace, true);
+            }
         } else if (same(*trace)) {
             trace->evidence = link.evidence;
             damage(*trace, true);
         }
     }
     if (link.change == Change::Added) {
-        auto& target = trail == trails_.end() ? oldest_slot(trails_) : *trail;
-        damage(target, false);
-        target = stroke;
-        if (link.evidence != Evidence::Remaining) target.start += std::min(int(link.order) * 67, 540);
+        if (trail == trails_.end()) {
+            trail = std::find_if(trails_.begin(), trails_.end(), [&](const Stroke& slot) {
+                const int lifetime = slot.evidence == Evidence::Remaining ? plan_lifetime : line_lifetime;
+                return !slot.from || now - slot.start >= lifetime;
+            });
+        }
+        if (trail == trails_.end()) {
+            ESP_LOGW(tag, "Animation rejected: %zu slots busy, event=%llu",
+                     trails_.size(), static_cast<unsigned long long>(link.event));
+        } else {
+            damage(*trail, false);
+            *trail = stroke;
+            if (link.evidence != Evidence::Remaining) trail->start += std::min(int(link.order) * 67, 540);
+        }
     } else if (trail != trails_.end()) {
         damage(*trail, false);
         trail->evidence = link.evidence;
@@ -165,10 +182,8 @@ bool TrafficView::advance(int64_t now) {
         const auto previous = now_ - trail.start;
         const int life = trail.evidence == Evidence::Remaining ? plan_lifetime : line_lifetime;
         const bool expired = age >= life;
-        if (expired || previous < 0 ||
-            ((trail.evidence == Evidence::Remaining || age >= flight_time) && now / 125 != now_ / 125)) {
-            damage(trail, false);
-        }
+        if (trail.evidence == Evidence::Remaining &&
+            (expired || previous < 0 || now / 125 != now_ / 125)) damage(trail, false);
         if (trail.evidence != Evidence::Remaining && now / 40 != now_ / 40) {
             const auto prior_pulse = now_ / 40 * 40 - trail.start;
             const auto next_pulse = now / 40 * 40 - trail.start;
@@ -207,7 +222,7 @@ bool TrafficView::advance(int64_t now) {
 void TrafficView::draw_links(lv_layer_t* layer) const {
     const auto clip = layer->_clip_area;
     constexpr int width = tile_width * 2;
-    // Keep the per-region traffic limits and small ARGB layers on a full band.
+    // Keep the ARGB layers small even on a full band.
     for (int32_t x = clip.x1; x <= clip.x2; x += width) {
         layer->_clip_area.x1 = x;
         layer->_clip_area.x2 = std::min(clip.x2, x + width - 1);
@@ -218,20 +233,27 @@ void TrafficView::draw_links(lv_layer_t* layer) const {
 
 void TrafficView::draw_links_in_clip(lv_layer_t* layer) const {
     const auto& clip = layer->_clip_area;
-    // Keep LVGL's queued dash/ring draw tasks bounded even at a busy junction.
-    draw_recent<8>(traces_, [&](const Stroke& s) { return touches(s, clip, true); },
-        [&](const Stroke& s) {
-            const auto opacity = trace_opacity(now_ - s.start);
-            if (opacity > LV_OPA_MIN) {
-                draw_trace(layer, s.a, s.b, light_packet, light_outline, opacity,
-                           s.evidence == Evidence::Verified, true);
+    unsigned queued = 0;
+    draw_in_order(traces_, [&](const Stroke& stroke) { return touches(stroke, clip, true); },
+        [&](const Stroke& stroke) {
+            const auto opacity = trace_opacity(now_ - stroke.start);
+            if (opacity <= LV_OPA_MIN) return;
+            draw_trace(layer, stroke.a, stroke.b, light_packet, light_outline, opacity,
+                       stroke.evidence == Evidence::Verified, true);
+            // Drain in batches to bound draw tasks without hiding traces.
+            if (++queued == 8) {
+                while (layer->draw_task_head) lv_draw_dispatch();
+                queued = 0;
             }
         });
-    draw_recent<6>(trails_, [&](const Stroke& s) { return now_ >= s.start && touches(s, clip, false); },
-        [&](const Stroke& s) {
-            draw_active_link(layer, s.a, s.b, s.evidence, now_ - s.start,
-                             light_packet, light_outline, light_planned);
-        });
+    // For observed links, the lasting stroke is visible from the start. Only
+    // the moving pulse ends with the animation. Plans keep their neutral color.
+    draw_in_order(trails_, [&](const Stroke& stroke) {
+        return stroke.evidence == Evidence::Remaining && now_ >= stroke.start && touches(stroke, clip, false);
+    }, [&](const Stroke& stroke) {
+        draw_active_link(layer, stroke.a, stroke.b, stroke.evidence, now_ - stroke.start,
+                         light_packet, light_outline, light_planned);
+    });
 }
 
 void TrafficView::draw_pulses(lv_layer_t* layer) const {

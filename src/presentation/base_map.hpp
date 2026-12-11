@@ -6,11 +6,11 @@
 namespace meshmon {
 
 struct BaseMapPalette {
-    uint32_t land, water, minor_road, major_road, park, rail;
+    uint32_t land, water, minor_road, major_road, park, rail, waterway, district;
 };
 
-inline constexpr BaseMapPalette light_base_map{0xe4e9e2, 0x9fc9e7, 0xc3cec6, 0xa9b8ad, 0xb9d3ad, 0x797781};
-inline constexpr BaseMapPalette dark_base_map{0x253437, 0x0c1c2b, 0x344347, 0x485857, 0x354c3c, 0x85848f};
+inline constexpr BaseMapPalette light_base_map{0xe4e9e2, 0x9fc9e7, 0xc3cec6, 0xa9b8ad, 0xb9d3ad, 0x797781, 0x4f8eb8, 0x959b9e};
+inline constexpr BaseMapPalette dark_base_map{0x253437, 0x0c1c2b, 0x344347, 0x485857, 0x354c3c, 0x85848f, 0x5290b0, 0x70797c};
 
 struct NodePalette {
     uint32_t outline, relay, node;
