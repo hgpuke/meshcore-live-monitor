@@ -1,5 +1,6 @@
 #include "scene.hpp"
 #include "presentation/base_map.hpp"
+#include "presentation/traffic_graphics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,14 +10,13 @@
 
 namespace meshmon {
 namespace {
+using namespace graphics;
+
 constexpr int W = Viewport::width;
 constexpr int H = Viewport::height;
-constexpr int line_lifetime = 2700, plan_lifetime = 2100, flight_time = 610;
 constexpr size_t max_trails = 128;
-constexpr int64_t trace_lifetime_ms = 180'000;
 constexpr int64_t trace_redraw_ms = 1000;
 constexpr size_t max_traces = 256;
-constexpr double short_trace_px = 14; // Two node markers with too little exposed line between them.
 
 struct Palette {
     BaseMapPalette map;
@@ -32,9 +32,9 @@ constexpr Palette light_palette{
     light_base_map,
     0xf4f7f8, 0x9babb0, 0x192c35, 0x30464b, 0x506973, 0xf1f6f5, // Text and panels
     light_nodes, 0x14735f, // Nodes
-    0xf1f7f5, 0x4d6079, // Links
+    light_outline, light_planned, // Links
     0xc6e8d9, 0xd4e5f3, 0x855309, 0x146248, 0x9e3430, // Status
-    0xe65c00,
+    light_packet,
 };
 
 constexpr Palette dark_palette{
@@ -71,114 +71,6 @@ void dot(lv_layer_t* layer, Point p, int radius, uint32_t color, uint8_t opa = 2
     if (visible(p, radius)) {
         rect(layer, px(p.x) - radius, px(p.y) - radius, radius * 2 + 1, radius * 2 + 1, color, opa, radius + 1);
     }
-}
-
-bool clip_line(Point a, Point b, int margin, double& first, double& last) {
-    const auto clip_axis = [&](double start, double end, int extent) {
-        if (start == end) return start >= -margin && start <= extent + margin;
-        const double enter = (-margin - start) / (end - start);
-        const double exit = (extent + margin - start) / (end - start);
-        const auto [low, high] = std::minmax(enter, exit);
-        first = std::max(first, low);
-        last = std::min(last, high);
-        return first < last;
-    };
-    return clip_axis(a.x, b.x, W) && clip_axis(a.y, b.y, H);
-}
-
-bool line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width = 1,
-          uint8_t opa = 255, int dash = 0) {
-    if (opa < 3 || (a.x == b.x && a.y == b.y)) return false;
-    double first = 0, last = 1;
-    if (!clip_line(a, b, width, first, last)) return false;
-    if (dash > 0) {
-        const double length = std::hypot(b.x - a.x, b.y - a.y);
-        const int period = dash + 5;
-        bool drawn = false;
-        for (double offset = std::floor(first * length / period) * period;
-             offset < last * length; offset += period) {
-            const auto ease = [&](double distance) {
-                return Point{a.x + (b.x - a.x) * distance / length, a.y + (b.y - a.y) * distance / length};
-            };
-            drawn |= line(layer, ease(offset), ease(std::min(offset + dash, length)), color, width, opa);
-        }
-        return drawn;
-    }
-    lv_draw_line_dsc_t dsc;
-    lv_draw_line_dsc_init(&dsc);
-    dsc.p1 = {static_cast<float>(a.x), static_cast<float>(a.y)};
-    dsc.p2 = {static_cast<float>(b.x), static_cast<float>(b.y)};
-    dsc.color = lv_color_hex(color);
-    dsc.width = width;
-    dsc.opa = opa;
-    dsc.round_start = dsc.round_end = width > 1;
-    lv_draw_line(layer, &dsc);
-    return true;
-}
-
-void trace_ring(lv_layer_t* layer, Point center, int radius, int width, uint32_t color,
-                uint8_t opacity, bool verified) {
-    lv_draw_arc_dsc_t dsc;
-    lv_draw_arc_dsc_init(&dsc);
-    dsc.center = {px(center.x), px(center.y)};
-    dsc.radius = radius;
-    dsc.width = width;
-    dsc.color = lv_color_hex(color);
-    dsc.opa = opacity;
-    const int step = verified ? 360 : 90;
-    const int sweep = verified ? 360 : 52;
-    for (int angle = 0; angle < 360; angle += step) {
-        dsc.start_angle = angle;
-        dsc.end_angle = angle + sweep;
-        lv_draw_arc(layer, &dsc);
-    }
-}
-
-bool draw_trace(lv_layer_t* layer, Point from, Point to, uint32_t color, uint32_t outline,
-                lv_opa_t opacity, bool verified) {
-    const int width = verified ? 4 : 3;
-    const double length = std::hypot(to.x - from.x, to.y - from.y);
-    const bool ring = length <= short_trace_px;
-    const Point center{(from.x + to.x) / 2, (from.y + to.y) / 2};
-    const int radius = ring ? 8 + int(std::ceil(length / 2)) : 0;
-    lv_area_t bounds;
-    if (ring) {
-        const int extent = radius + 1;
-        if (!visible(center, extent)) return false;
-        bounds = {px(center.x) - extent, px(center.y) - extent,
-                  px(center.x) + extent, px(center.y) + extent};
-    } else {
-        const int margin = width + 2;
-        double first = 0, last = 1;
-        if (!clip_line(from, to, margin, first, last)) return false;
-        bounds = {int(std::floor(std::min(from.x, to.x))) - margin,
-                  int(std::floor(std::min(from.y, to.y))) - margin,
-                  int(std::ceil(std::max(from.x, to.x))) + margin,
-                  int(std::ceil(std::max(from.y, to.y))) + margin};
-    }
-
-    // Composite the fixed stroke and casing together before applying the trace's fade.
-    // The parent clip limits each temporary layer to the current display strip.
-    const auto& clip = layer->_clip_area;
-    bounds = {std::max(bounds.x1, clip.x1), std::max(bounds.y1, clip.y1),
-              std::min(bounds.x2, clip.x2), std::min(bounds.y2, clip.y2)};
-    if (bounds.x1 > bounds.x2 || bounds.y1 > bounds.y2) return true;
-    auto* stroke = lv_draw_layer_create(layer, LV_COLOR_FORMAT_ARGB8888, &bounds);
-    if (!stroke) return false;
-    if (ring) {
-        trace_ring(stroke, center, radius + 1, width + 2, outline, LV_OPA_COVER, verified);
-        trace_ring(stroke, center, radius, width - 1, color, LV_OPA_COVER, verified);
-    } else {
-        const int dash = verified ? 0 : 9;
-        line(stroke, from, to, outline, width + 2, LV_OPA_COVER * 3 / 4, dash);
-        line(stroke, from, to, color, width, LV_OPA_COVER, dash);
-    }
-    lv_draw_image_dsc_t dsc;
-    lv_draw_image_dsc_init(&dsc);
-    dsc.src = stroke;
-    dsc.opa = opacity;
-    lv_draw_layer(layer, &dsc, &bounds);
-    return true;
 }
 
 void text(lv_layer_t* layer, const lv_font_t* font, int x, int y, int width,
@@ -406,9 +298,7 @@ void Scene::draw_map(lv_layer_t* layer) {
         for (const auto& trace : traces_) {
             if (trace.link.evidence != kind) continue;
             const auto age = time_ms_ - trace.last_activity_ms;
-            const auto remaining = std::clamp(trace_lifetime_ms - age, int64_t{0}, trace_lifetime_ms);
-            const auto opacity = static_cast<lv_opa_t>((LV_OPA_COVER * remaining + trace_lifetime_ms / 2) /
-                                                       trace_lifetime_ms);
+            const auto opacity = trace_opacity(age);
             if (opacity <= LV_OPA_MIN) continue;
             traces_visible_ += draw_trace(layer, view_.screen(trace.from), view_.screen(trace.to),
                                           packet_color(theme), theme.link_outline,
@@ -426,23 +316,10 @@ void Scene::draw_map(lv_layer_t* layer) {
             if (age < 0 || !trail.link.from->location || !trail.link.to->location) continue;
             const auto p1 = view_.screen(web_mercator(*trail.link.from->location));
             const auto p2 = view_.screen(web_mercator(*trail.link.to->location));
-            if (kind == Evidence::Remaining) {
-                const auto opacity = std::clamp(124 - int(age) * 124 / plan_lifetime, 0, 124);
-                line(layer, p1, p2, theme.planned, 1, static_cast<uint8_t>(opacity), 3);
-                continue;
-            }
-
             const auto color = packet_color(theme);
-            const bool verified = kind == Evidence::Verified;
-            const int intensity = verified ? 252 : 220;
-            const auto opacity = static_cast<uint8_t>(std::clamp(intensity * (line_lifetime - int(age)) /
-                                (line_lifetime - flight_time), 0, intensity));
-            const int dash = verified ? 0 : 9;
-            line(layer, p1, p2, theme.link_outline, verified ? 5 : 4, opacity, dash);
-            line(layer, p1, p2, color, verified ? 3 : 2, opacity, dash);
-            if (age <= flight_time) {
-                const double move = double(age) / flight_time;
-                pulses[pulse_count++] = {{p1.x + (p2.x - p1.x) * move, p1.y + (p2.y - p1.y) * move}, color};
+            draw_active_link(layer, p1, p2, kind, age, color, theme.link_outline, theme.planned);
+            if (kind != Evidence::Remaining && age <= flight_time) {
+                pulses[pulse_count++] = {pulse_position(p1, p2, age), color};
             }
         }
     }

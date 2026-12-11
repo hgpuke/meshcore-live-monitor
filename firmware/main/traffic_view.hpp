@@ -1,0 +1,40 @@
+#pragma once
+
+#include "presentation/traffic_graphics.hpp"
+
+#include <array>
+#include <bitset>
+
+class TrafficView {
+public:
+    void attach(lv_obj_t* object) { object_ = object; }
+    void on_link(const meshmon::Link& link, const meshmon::Viewport& view, int64_t now);
+    void damage_marker(meshmon::Point point);
+    bool advance(int64_t now);
+    void draw_links(lv_layer_t* layer) const;
+    void draw_pulses(lv_layer_t* layer) const;
+
+private:
+    struct Stroke {
+        const meshmon::Node* from = nullptr;
+        const meshmon::Node* to = nullptr;
+        meshmon::Point a{}, b{};
+        uint64_t event = 0;
+        int64_t start = 0;
+        meshmon::Evidence evidence{};
+    };
+
+    static constexpr int cols = meshmon::Viewport::width / meshmon::graphics::tile_width;
+    static constexpr int rows = meshmon::Viewport::height / meshmon::graphics::tile_height;
+    static_assert(cols * meshmon::graphics::tile_width == meshmon::Viewport::width);
+    static_assert(rows * meshmon::graphics::tile_height == meshmon::Viewport::height);
+
+    void damage(const lv_area_t& area);
+    void damage(const Stroke& stroke, bool trace);
+    std::array<Stroke, 24> traces_{};
+    std::array<Stroke, 12> trails_{};
+    std::bitset<cols * rows> dirty_{};
+    lv_obj_t* object_ = nullptr;
+    int64_t now_ = 0;
+    size_t cursor_ = 0;
+};

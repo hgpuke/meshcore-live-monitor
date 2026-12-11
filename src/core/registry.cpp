@@ -49,7 +49,7 @@ bool Registry::import(std::istream& stream) {
     };
     const auto doc = Json::parse(stream, filter, false);
     const auto& rows = field(doc, "nodes");
-    if (!rows.is_array() || rows.empty() || rows.size() > capacity) return false;
+    if (!rows.is_array() || rows.empty() || rows.size() > limit_) return false;
     bool valid = false;
     for (const auto& row : rows) {
         const auto key = public_key(string_field(row, "public_key"));
@@ -92,7 +92,7 @@ bool Registry::update(Node incoming, bool fill_missing) {
     if (incoming.location) incoming.location = position(incoming.location->lat, incoming.location->lon);
     const auto existing = nodes_.find(incoming.key);
     if (existing == nodes_.end()) {
-        if (nodes_.size() == capacity) {
+        if (nodes_.size() == limit_) {
             if (!overflow_) ++revision_;
             overflow_ = true;
             return false;

@@ -1,0 +1,211 @@
+#include "traffic_view.hpp"
+#include "presentation/base_map.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+using namespace meshmon;
+using namespace meshmon::graphics;
+
+namespace {
+lv_area_t tile_area(size_t index) {
+    constexpr int cols = Viewport::width / tile_width;
+    const int x = int(index % cols) * tile_width;
+    const int y = int(index / cols) * tile_height;
+    return {x, y, x + tile_width - 1, y + tile_height - 1};
+}
+
+lv_area_t point_area(Point point, int radius) {
+    const int x = std::lround(point.x), y = std::lround(point.y);
+    return {x - radius, y - radius, x + radius, y + radius};
+}
+
+bool overlaps(const lv_area_t& a, const lv_area_t& b) {
+    return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
+}
+
+template<class Array>
+auto& oldest_slot(Array& entries) {
+    auto free = std::find_if(entries.begin(), entries.end(), [](const auto& entry) { return !entry.from; });
+    if (free != entries.end()) return *free;
+    return *std::min_element(entries.begin(), entries.end(),
+                             [](const auto& a, const auto& b) { return a.start < b.start; });
+}
+
+template<class Stroke>
+bool touches(const Stroke& stroke, const lv_area_t& area, bool trace) {
+    lv_area_t ring;
+    if (trace && trace_ring_bounds(stroke.a, stroke.b, ring)) return overlaps(area, ring);
+    return line_intersects(stroke.a, stroke.b, area, 7);
+}
+
+template<size_t limit, class Array, class Filter, class Draw>
+void draw_recent(const Array& entries, Filter include, Draw draw) {
+    std::array<const typename Array::value_type*, std::tuple_size_v<Array>> visible{};
+    size_t count = 0;
+    for (const auto& entry : entries) {
+        if (entry.from && include(entry)) visible[count++] = &entry;
+    }
+    const size_t selected = std::min(count, limit);
+    std::partial_sort(visible.begin(), visible.begin() + selected, visible.begin() + count,
+                      [](const auto* a, const auto* b) { return a->start > b->start; });
+    // Compose weaker claims first, oldest first within each evidence level.
+    for (const auto kind : {Evidence::Remaining, Evidence::Inferred, Evidence::Verified}) {
+        for (size_t i = selected; i > 0; --i) {
+            if (visible[i - 1]->evidence == kind) draw(*visible[i - 1]);
+        }
+    }
+}
+
+void dot(lv_layer_t* layer, Point point, int radius, uint32_t color) {
+    const auto area = point_area(point, radius);
+    lv_draw_rect_dsc_t dsc;
+    lv_draw_rect_dsc_init(&dsc);
+    dsc.bg_color = lv_color_hex(color);
+    dsc.radius = radius + 1;
+    lv_draw_rect(layer, &dsc, &area);
+}
+} // namespace
+
+void TrafficView::damage(const lv_area_t& area) {
+    if (!object_) return;
+    for (size_t i = 0; i < dirty_.size(); ++i) {
+        if (overlaps(area, tile_area(i))) dirty_.set(i);
+    }
+}
+
+void TrafficView::damage(const Stroke& stroke, bool trace) {
+    if (!object_ || !stroke.from) return;
+    lv_area_t ring;
+    if (trace && trace_ring_bounds(stroke.a, stroke.b, ring)) {
+        damage(ring);
+        return;
+    }
+    for (size_t i = 0; i < dirty_.size(); ++i) {
+        if (line_intersects(stroke.a, stroke.b, tile_area(i), 7)) dirty_.set(i);
+    }
+}
+
+void TrafficView::damage_marker(Point point) { damage(point_area(point, 5)); }
+
+void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
+    if (!object_) return;
+    const auto directed = [&](const Stroke& stroke) { return stroke.from == link.from && stroke.to == link.to; };
+    const auto same = [&](const Stroke& stroke) { return stroke.event == link.event && directed(stroke); };
+    auto trace = std::find_if(traces_.begin(), traces_.end(), [&](const Stroke& stroke) {
+        return directed(stroke) || (stroke.from == link.to && stroke.to == link.from);
+    });
+    auto trail = std::find_if(trails_.begin(), trails_.end(), same);
+
+    if (link.change == Change::Removed || link.evidence == Evidence::Remaining) {
+        if (trace != traces_.end() && same(*trace)) {
+            damage(*trace, true);
+            *trace = {};
+        }
+    }
+    if (link.change == Change::Removed) {
+        if (trail != trails_.end()) {
+            damage(*trail, false);
+            *trail = {};
+        }
+        return;
+    }
+    if (!link.from->location || !link.to->location) return;
+    const Stroke stroke{link.from, link.to, view.screen(web_mercator(*link.from->location)),
+                        view.screen(web_mercator(*link.to->location)), link.event, now, link.evidence};
+    if (link.evidence != Evidence::Remaining) {
+        if (link.change == Change::Added || trace == traces_.end()) {
+            auto& target = trace == traces_.end() ? oldest_slot(traces_) : *trace;
+            damage(target, true);
+            target = stroke;
+            damage(target, true);
+        } else if (same(*trace)) {
+            trace->evidence = link.evidence;
+            damage(*trace, true);
+        }
+    }
+    if (link.change == Change::Added) {
+        auto& target = trail == trails_.end() ? oldest_slot(trails_) : *trail;
+        damage(target, false);
+        target = stroke;
+        if (link.evidence != Evidence::Remaining) target.start += std::min(int(link.order) * 67, 540);
+    } else if (trail != trails_.end()) {
+        damage(*trail, false);
+        trail->evidence = link.evidence;
+    }
+}
+
+bool TrafficView::advance(int64_t now) {
+    if (!object_) return false;
+    for (auto& trace : traces_) {
+        if (!trace.from) continue;
+        const bool expired = now - trace.start >= trace_lifetime_ms;
+        if (expired || now / 1000 != now_ / 1000) damage(trace, true);
+        if (expired) trace = {};
+    }
+
+    for (auto& trail : trails_) {
+        if (!trail.from || now < trail.start) continue;
+        const auto age = now - trail.start;
+        const auto previous = now_ - trail.start;
+        const int life = trail.evidence == Evidence::Remaining ? plan_lifetime : line_lifetime;
+        const bool expired = age >= life;
+        if (expired || previous < 0 ||
+            ((trail.evidence == Evidence::Remaining || age >= flight_time) && now / 125 != now_ / 125)) {
+            damage(trail, false);
+        }
+        if (trail.evidence != Evidence::Remaining && now / 40 != now_ / 40) {
+            const auto prior_pulse = now_ / 40 * 40 - trail.start;
+            const auto next_pulse = now / 40 * 40 - trail.start;
+            if (prior_pulse >= 0 && prior_pulse <= flight_time) {
+                damage(point_area(pulse_position(trail.a, trail.b, prior_pulse), 7));
+            }
+            if (next_pulse >= 0 && next_pulse <= flight_time) {
+                damage(point_area(pulse_position(trail.a, trail.b, next_pulse), 7));
+            }
+        }
+        if (expired) trail = {};
+    }
+    now_ = now;
+
+    int submitted = 0;
+    for (size_t i = 0; dirty_.any() && i < dirty_.size() && submitted < 4; ++i) {
+        cursor_ = (cursor_ + 1) % dirty_.size();
+        if (!dirty_.test(cursor_)) continue;
+        dirty_.reset(cursor_);
+        const auto area = tile_area(cursor_);
+        lv_obj_invalidate_area(object_, &area);
+        ++submitted;
+    }
+    return submitted != 0;
+}
+
+void TrafficView::draw_links(lv_layer_t* layer) const {
+    const auto& clip = layer->_clip_area;
+    // Keep LVGL's queued dash/ring draw tasks bounded even at a busy junction.
+    draw_recent<8>(traces_, [&](const Stroke& s) { return touches(s, clip, true); },
+        [&](const Stroke& s) {
+            const auto opacity = trace_opacity(now_ - s.start);
+            if (opacity > LV_OPA_MIN) {
+                draw_trace(layer, s.a, s.b, light_packet, light_outline, opacity,
+                           s.evidence == Evidence::Verified, true);
+            }
+        });
+    draw_recent<6>(trails_, [&](const Stroke& s) { return now_ >= s.start && touches(s, clip, false); },
+        [&](const Stroke& s) {
+            draw_active_link(layer, s.a, s.b, s.evidence, now_ - s.start,
+                             light_packet, light_outline, light_planned);
+        });
+}
+
+void TrafficView::draw_pulses(lv_layer_t* layer) const {
+    for (const auto& trail : trails_) {
+        const auto age = now_ / 40 * 40 - trail.start;
+        if (!trail.from || trail.evidence == Evidence::Remaining || age < 0 || age > flight_time) continue;
+        const auto point = pulse_position(trail.a, trail.b, age);
+        if (!overlaps(point_area(point, 6), layer->_clip_area)) continue;
+        dot(layer, point, 6, light_nodes.outline);
+        dot(layer, point, 4, light_packet);
+        dot(layer, point, 2, 0xffffff);
+    }
+}

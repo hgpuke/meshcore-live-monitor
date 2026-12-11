@@ -1,6 +1,6 @@
 #include "live.hpp"
 #include "memory.hpp"
-#include "core/mqtt.hpp"
+#include "core/traffic.hpp"
 
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
@@ -30,13 +30,24 @@ std::atomic<Link> wifi{Link::Config};
 std::atomic<Broker> broker{Broker::Down};
 std::atomic<bool> time_ready{false};
 std::atomic<uint32_t> link_generation{0}, mqtt_generation{0};
-std::atomic<uint32_t> last_wifi_failure{0}, subscription_started{0}, reports{0};
+std::atomic<uint32_t> last_wifi_failure{0}, subscription_started{0}, reports{0}, dropped{0};
 std::atomic<esp_mqtt_client_handle_t> client{nullptr};
 
 // The MQTT callback runs on the client task. Fragment state lives there.
 int subscribe_id = -1;
 bool packet_pending = false;
-uint32_t last_traffic_log = 0;
+bool message_pending = false;
+
+constexpr size_t queue_size = 4;
+struct Message {
+    std::array<char, 256> topic;
+    std::array<char, 1024> payload;
+    size_t topic_size, payload_size;
+    int64_t time_ms;
+};
+std::array<Message, queue_size> messages;
+// The MQTT task publishes complete slots, and the LVGL task releases them after ingest.
+std::atomic<uint32_t> written{0}, read{0};
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
@@ -100,22 +111,47 @@ bool current_link() {
     return wifi == Link::Ready && mqtt_generation == link_generation.load();
 }
 
-void count_packet(const esp_mqtt_event_t& event) {
+void receive(const esp_mqtt_event_t& event) {
+    const auto index = written.load(std::memory_order_relaxed);
+    auto& message = messages[index % queue_size];
     if (event.current_data_offset == 0 && event.topic && event.topic_len > 0) {
-        packet_pending = !event.retain && event.topic_len <= 256 &&
-                         event.total_data_len > 0 && event.total_data_len <= meshmon::max_mqtt_payload &&
-                         meshmon::topic_type({event.topic, static_cast<size_t>(event.topic_len)}) ==
-                             meshmon::Topic::Packets;
+        packet_pending = false;
+        message_pending = false;
+        if (event.topic_len > int(message.topic.size()) || event.total_data_len <= 0 ||
+            event.total_data_len > meshmon::max_mqtt_payload) return;
+        const auto topic = meshmon::topic_type({event.topic, static_cast<size_t>(event.topic_len)});
+        packet_pending = topic == meshmon::Topic::Packets && !event.retain;
+        // The SD seed and live status supply node positions. Skip bulk neighbor listings.
+        message_pending = packet_pending || topic == meshmon::Topic::Status;
+        if (message_pending && (event.total_data_len > int(message.payload.size()) ||
+                                index - read.load(std::memory_order_acquire) == queue_size)) {
+            ++dropped;
+            message_pending = false;
+        }
+        if (message_pending) {
+            message.topic_size = event.topic_len;
+            message.payload_size = event.total_data_len;
+            std::memcpy(message.topic.data(), event.topic, message.topic_size);
+        }
     }
-    if (!packet_pending || event.current_data_offset + event.data_len != event.total_data_len) return;
-    packet_pending = false;
-    const auto count = ++reports;
-    const auto now = now_ms();
-    if (count == 1 || now - last_traffic_log >= 15'000) {
-        last_traffic_log = now;
-        ESP_LOGI(tag, "Live packet reports: %" PRIu32, count);
-        memory("live traffic");
+
+    if (message_pending && event.data_len > 0) {
+        if (!event.data || event.current_data_offset < 0 ||
+            size_t(event.current_data_offset) > message.payload_size ||
+            size_t(event.data_len) > message.payload_size - size_t(event.current_data_offset)) {
+            ++dropped;
+            message_pending = false;
+        } else {
+            std::memcpy(message.payload.data() + event.current_data_offset, event.data, event.data_len);
+        }
     }
+    if (event.current_data_offset + event.data_len != event.total_data_len) return;
+    if (packet_pending) ++reports;
+    if (message_pending) {
+        message.time_ms = esp_timer_get_time() / 1000;
+        written.store(index + 1, std::memory_order_release);
+    }
+    packet_pending = message_pending = false;
 }
 
 void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
@@ -155,10 +191,10 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
         break;
     }
     case MQTT_EVENT_DATA:
-        if (current_link() && (broker == Broker::Online || broker == Broker::Subscribing)) count_packet(*event);
+        if (current_link() && (broker == Broker::Online || broker == Broker::Subscribing)) receive(*event);
         break;
     case MQTT_EVENT_DISCONNECTED:
-        packet_pending = false;
+        packet_pending = message_pending = false;
         broker = Broker::Down;
         ESP_LOGI(tag, "MQTT disconnected");
         break;
@@ -299,7 +335,18 @@ Status poll() {
         }
         break;
     }
-    return {wifi_text, mqtt_text, reports};
+    return {wifi_text, mqtt_text, reports, dropped};
+}
+
+void drain(meshmon::Traffic& traffic) {
+    auto index = read.load(std::memory_order_relaxed);
+    const auto end = written.load(std::memory_order_acquire);
+    for (int count = 0; index != end && count < 2; ++count) {
+        const auto& message = messages[index % queue_size];
+        traffic.ingest({message.topic.data(), message.topic_size},
+                       {message.payload.data(), message.payload_size}, message.time_ms);
+        read.store(++index, std::memory_order_release);
+    }
 }
 
 } // namespace live

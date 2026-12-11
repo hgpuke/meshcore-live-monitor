@@ -1,4 +1,14 @@
 dependencies:
+  espressif/libsodium:
+    component_hash: d4066b373fc6d4c5196db42aeea7faef4ac7f3080af96c2b74e2476c08b78dc1
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.0.22~1
   espressif/mqtt:
     component_hash: fb18bc3b65aa8c94693a9811ffc322cca8a65d92d5ec84983d3e385080e3969c
     dependencies:
@@ -14,7 +24,8 @@ dependencies:
       type: idf
     version: 6.1.0
 direct_dependencies:
+- espressif/libsodium
 - espressif/mqtt
-manifest_hash: 7dcb35ce0b9dd85c4431f2ddb84961f9f34b6e68c1e591e598980c27edca73dd
+manifest_hash: c0d8ae33ee9e57df6e331938e64e74b6f25f7a430bfbe65db7bf859543516727
 target: esp32
 version: 3.0.0

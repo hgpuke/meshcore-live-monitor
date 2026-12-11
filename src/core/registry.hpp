@@ -37,11 +37,11 @@ struct Identity {
 
 class Registry {
 public:
-    Registry() = default;
+    static constexpr size_t capacity = 512;
+    explicit Registry(size_t limit = capacity) : limit_(limit) {}
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
-    static constexpr size_t capacity = 512;
     using Nodes = std::map<std::string, Node, std::less<>>;
 
     bool import(std::istream& json);
@@ -54,6 +54,7 @@ public:
 
 private:
     void rebuild_prefixes();
+    const size_t limit_;
     Nodes nodes_;
     std::unordered_map<std::string, const Node*> prefixes_, relays_;
     uint64_t revision_ = 0;

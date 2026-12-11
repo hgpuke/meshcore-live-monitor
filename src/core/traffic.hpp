@@ -38,9 +38,15 @@ public:
     static constexpr size_t observation_limit = 16;
     static constexpr size_t link_limit = 112;
 
-    Traffic(Registry& registry, Listener listener);
+    struct Limits {
+        size_t events, observations, links, hops;
+    };
+
+    Traffic(Registry& registry, Listener listener,
+            Limits limits = {event_limit, observation_limit, link_limit, 255});
     void ingest(std::string_view topic, std::string_view payload, int64_t time_ms);
     void observe(Observation report, int64_t time_ms);
+    void expire(int64_t time_ms);
     void reset();
     const TrafficStats& stats() const { return stats_; }
 
@@ -70,11 +76,11 @@ private:
         bool ambiguity_counted = false;
     };
 
-    void expire(int64_t time_ms);
     void refresh(Event& event);
     void refresh_on_registry_change();
     Registry& registry_;
     Listener listener_;
+    const Limits limits_;
     std::deque<Event> events_;
     TrafficStats stats_;
     int64_t time_ms_ = 0;

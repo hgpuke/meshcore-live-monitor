@@ -1,6 +1,7 @@
 #include "presentation/base_map.hpp"
 #include "live.hpp"
 #include "memory.hpp"
+#include "traffic_view.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -14,6 +15,7 @@
 #include "freertos/task.h"
 #include "src/draw/sw/lv_draw_sw_utils.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cinttypes>
 #include <cstdio>
@@ -37,7 +39,22 @@ SemaphoreHandle_t transfer_done;
 meshmon::MapData map;
 meshmon::Viewport view;
 
-meshmon::Registry registry;
+constexpr size_t node_limit = 144;
+meshmon::Registry registry{node_limit};
+TrafficView traffic_view;
+meshmon::Traffic traffic{registry, [](const meshmon::Link& link) {
+    traffic_view.on_link(link, view, esp_timer_get_time() / 1000);
+}, {6, 4, 12, 16}};
+
+struct Marker {
+    const meshmon::Node* node;
+    meshmon::Point point;
+    meshmon::Role role;
+};
+std::array<Marker, node_limit> markers;
+size_t markers_used = 0;
+uint32_t map_pixels_sent = 0;
+lv_obj_t* events_label;
 lv_obj_t* wifi_label;
 lv_obj_t* mqtt_label;
 lv_obj_t* reports_label;
@@ -126,6 +143,10 @@ void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
     command(0x2a, {hi(area->x1), lo(area->x1), hi(area->x2), lo(area->x2)});
     command(0x2b, {hi(area->y1), lo(area->y1), hi(area->y2), lo(area->y2)});
     const auto count = lv_area_get_width(area) * lv_area_get_height(area);
+    if (area->y1 < meshmon::Viewport::height) {
+        map_pixels_sent += lv_area_get_width(area) *
+                          (std::min<int32_t>(area->y2, meshmon::Viewport::height - 1) - area->y1 + 1);
+    }
     lv_draw_sw_rgb565_swap(pixels, count);
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd, 0x2c, pixels, count * sizeof(uint16_t)));
     ESP_ERROR_CHECK(xSemaphoreTake(transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);
@@ -173,14 +194,73 @@ bool load_nodes() {
     return file && registry.import(file);
 }
 
-void update_status(live::Status current) {
-    static live::Status previous{nullptr, nullptr, UINT32_MAX};
+void refresh_markers() {
+    static uint64_t revision = 0;
+    if (revision == registry.revision()) return;
+    revision = registry.revision();
+    for (const auto& [key, node] : registry.nodes()) {
+        if (!node.location) continue;
+        const auto point = view.screen(meshmon::web_mercator(*node.location));
+        const auto end = markers.begin() + markers_used;
+        const auto marker = std::find_if(markers.begin(), end, [&](const Marker& old) { return old.node == &node; });
+        if (marker == end) {
+            markers[markers_used++] = {&node, point, node.role};
+        } else {
+            if (marker->point.x == point.x && marker->point.y == point.y && marker->role == node.role) continue;
+            traffic_view.damage_marker(marker->point);
+            *marker = {&node, point, node.role};
+        }
+        traffic_view.damage_marker(point);
+    }
+}
+
+void count_label(lv_obj_t* label, uint64_t count, const char* text) {
+    const char* unit = "";
+    if (count >= 1'000'000) {
+        count /= 1'000'000;
+        unit = "M";
+    } else if (count >= 10'000) {
+        count /= 1000;
+        unit = "k";
+    }
+    lv_label_set_text_fmt(label, "%" PRIu64 "%s %s", count, unit, text);
+}
+
+void update_status(live::Status current, uint64_t events) {
+    static live::Status previous{nullptr, nullptr, UINT32_MAX, 0};
+    static uint64_t previous_events = UINT64_MAX;
     if (current.wifi != previous.wifi) lv_label_set_text_static(wifi_label, current.wifi);
     if (current.mqtt != previous.mqtt) lv_label_set_text_static(mqtt_label, current.mqtt);
-    if (current.reports != previous.reports) {
-        lv_label_set_text_fmt(reports_label, "%" PRIu32 " rapp", current.reports);
-    }
+    if (current.reports != previous.reports) count_label(reports_label, current.reports, "rapp");
+    if (events != previous_events) count_label(events_label, events, "unika");
     previous = current;
+    previous_events = events;
+}
+
+void render_traffic(int64_t now, live::Status status) {
+    static int64_t last_log = 0;
+    static uint32_t batches = 0, sum_us = 0, max_us = 0;
+    static uint32_t last_reports = 0;
+    if (traffic_view.advance(now)) {
+        const auto start = esp_timer_get_time();
+        lv_refr_now(nullptr);
+        const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
+        ++batches;
+        sum_us += elapsed;
+        max_us = std::max(max_us, elapsed);
+    }
+    if ((batches || last_reports != status.reports) && now - last_log >= 10'000) {
+        last_log = now;
+        last_reports = status.reports;
+        ESP_LOGI(tag, "Traffic: reports=%" PRIu32 " events=%" PRIu64 " links=%" PRIu64
+                 " rejected=%" PRIu64 " dropped=%" PRIu32 " nodes=%zu redraws=%" PRIu32
+                 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
+                 status.reports, traffic.stats().events, traffic.stats().links, traffic.stats().rejected,
+                 status.dropped, registry.nodes().size(), batches, batches ? sum_us / batches : 0,
+                 max_us, map_pixels_sent);
+        memory("live traffic");
+        batches = sum_us = max_us = map_pixels_sent = 0;
+    }
 }
 
 // The stock LVGL Montserrat font has no Swedish accents.
@@ -211,15 +291,16 @@ void show(const char* map_status, bool map_ready) {
         lv_obj_remove_style_all(terrain);
         lv_obj_set_size(terrain, width, meshmon::Viewport::height);
         lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
+        refresh_markers();
+        traffic_view.attach(terrain);
         lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
             auto* layer = lv_event_get_layer(event);
             meshmon::draw_base_map(layer, map, view, meshmon::light_base_map);
-            for (const auto& [key, node] : registry.nodes()) {
-                if (node.location) {
-                    const auto point = view.screen(meshmon::web_mercator(*node.location));
-                    meshmon::draw_map_node(layer, point, node.role, meshmon::light_nodes);
-                }
+            traffic_view.draw_links(layer);
+            for (size_t i = 0; i < markers_used; ++i) {
+                meshmon::draw_map_node(layer, markers[i].point, markers[i].role, meshmon::light_nodes);
             }
+            traffic_view.draw_pulses(layer);
         }, LV_EVENT_DRAW_MAIN, nullptr);
 
         for (const auto& place : map.places) {
@@ -249,14 +330,16 @@ void show(const char* map_status, bool map_ready) {
         lv_obj_set_pos(label, x, meshmon::Viewport::height + 7);
         return label;
     };
-    wifi_label = status_field(56);
-    mqtt_label = status_field(185);
-    reports_label = status_field(327);
+    wifi_label = status_field(50);
+    mqtt_label = status_field(158);
+    reports_label = status_field(271);
+    events_label = status_field(374);
     lv_label_set_text_static(status_field(8), "LPI");
-    update_status({"WiFi", "MQTT av", 0});
+    update_status({"WiFi", "MQTT av", 0, 0}, 0);
     lv_refr_now(nullptr);
     ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
     memory("first frame");
+    map_pixels_sent = 0;
 }
 
 } // namespace
@@ -295,7 +378,13 @@ extern "C" void app_main() {
 
     live::start();
     while (true) {
-        update_status(live::poll());
+        const auto status = live::poll();
+        live::drain(traffic);
+        const auto now = esp_timer_get_time() / 1000;
+        traffic.expire(now);
+        refresh_markers();
+        update_status(status, traffic.stats().events);
+        render_traffic(now, status);
         lv_timer_handler();
         delay_ms(20);
     }

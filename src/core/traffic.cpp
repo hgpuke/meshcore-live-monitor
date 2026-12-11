@@ -10,8 +10,9 @@ bool matches(const Node* node, const std::string& prefix) {
 }
 } // namespace
 
-Traffic::Traffic(Registry& registry, Listener listener)
-    : registry_(registry), listener_(std::move(listener)), registry_revision_(registry.revision()) {}
+Traffic::Traffic(Registry& registry, Listener listener, Limits limits)
+    : registry_(registry), listener_(std::move(listener)), limits_(limits),
+      registry_revision_(registry.revision()) {}
 
 bool Traffic::PairOrder::operator()(const Pair& a, const Pair& b) const {
     // All endpoints point into the stable registry.
@@ -39,7 +40,7 @@ void Traffic::ingest(std::string_view topic, std::string_view payload, int64_t t
     if (kind == Topic::Packets) {
         bool mismatch = false;
         auto observation = packet_report(topic, payload, mismatch);
-        if (!observation) {
+        if (!observation || observation->packet.hops.size() > limits_.hops) {
             ++stats_.rejected;
             return;
         }
@@ -64,7 +65,7 @@ void Traffic::observe(Observation report, int64_t time_ms) {
         return event.packet.hash == report.packet.hash && event.packet.flood() == report.packet.flood();
     });
     if (it == events_.rend()) {
-        if (events_.size() == event_limit) events_.pop_front();
+        if (events_.size() == limits_.events) events_.pop_front();
         events_.push_back({++stats_.events, time_ms_, std::move(report.packet), {std::move(frame)}, {}, {}});
         it = events_.rbegin();
     } else {
@@ -72,7 +73,7 @@ void Traffic::observe(Observation report, int64_t time_ms) {
             return old.observer == observer && old.direction == frame.direction &&
                    old.width == frame.width && old.hops == frame.hops;
         };
-        if (it->frames.size() < observation_limit &&
+        if (it->frames.size() < limits_.observations &&
             std::none_of(it->frames.begin(), it->frames.end(), same_frame)) {
             it->frames.push_back(std::move(frame));
         }
@@ -102,7 +103,7 @@ void Traffic::refresh(Event& event) {
         const Pair pair{from, to};
         const auto it = claims.find(pair);
         if (it == claims.end()) {
-            if (claims.size() < link_limit) claims.emplace(pair, Claim{evidence, static_cast<uint8_t>(order)});
+            if (claims.size() < limits_.links) claims.emplace(pair, Claim{evidence, static_cast<uint8_t>(order)});
         } else if (evidence > it->second.evidence) {
             it->second = {evidence, static_cast<uint8_t>(order)};
         }
@@ -232,7 +233,7 @@ void Traffic::refresh(Event& event) {
         if (existing != event.current.end() && existing->second.evidence == claim.evidence) continue;
         auto delivered = event.delivered.find(pair);
         if (delivered == event.delivered.end()) {
-            if (event.delivered.size() >= link_limit) continue;
+            if (event.delivered.size() >= limits_.links) continue;
             delivered = event.delivered.emplace(pair, Claim{Evidence::Remaining, 0}).first;
         }
         const bool observed = claim.evidence != Evidence::Remaining && delivered->second.evidence == Evidence::Remaining;

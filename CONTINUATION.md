@@ -20,6 +20,8 @@ Länkar som täcks av sina ändpunkters nodmarkörer visas nu som en heldragen e
 
 Kontrollera läsbarheten på den fysiska displayen. Läsbarhetstestets skärmbilder togs i SDL:s dummy-drivrutin. [README](README.md) innehåller bygg- och startkommandon.
 
-Etapp 1 är verifierad på FNK0114S. Efter första kartbilden återstod 247 852 byte internt heap med största block 122 880 byte och 0 byte PSRAM. Etapp 2 bygger med delad nodimport och nodgrafik, WiFi från SD, NTP och passiv MQTT över verifierad TLS. PSRAM-initieringen är avstängd. Nästa hårdvarutest gäller nodbild, återanslutning, paketräknare och seriella heapvärden under TLS och livetrafik.
+Etapp 2 är verifierad på FNK0114S. Vid livetrafik återstod 73 516 byte internt heap, största blocket var 65 536 byte och lägsta heapvärdet 56 928 byte. PSRAM saknas.
+
+Etapp 3 delar avkodning, trafikmotor och spårgrafik med Linux. ESP32:s kö begränsas till fyra meddelanden om högst 1 KiB och hanterar paketrapporter och nodstatus. Trafiken behåller högst 6 händelser samtidigt för rekonstruktion, 24 spår för uttoning och 12 animationer. Uttoningen använder rutor om högst 5 120 byte i stället för en bred ARGB-ritremsa om upp till 30 720 byte. LVGL:s lagerbudget är 6 KiB. Nästa steg är att på kortet följa minnesvärden, omritningstid, tappade meddelanden och spårens uttoning enligt seriell diagnostik och [README](README.md).
 
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.
