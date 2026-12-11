@@ -1,28 +1,19 @@
 #include "detail_maps.hpp"
 
 #include "core/json_fields.hpp"
+#include "map_library.hpp"
 #include "memory.hpp"
 #include "sd_maintenance.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 
 using namespace meshmon;
 
 namespace {
 constexpr size_t max_entries = 16;
-
-bool map_filename(std::string_view file) {
-    if (file.size() < 5 || file.size() > 56 || file.substr(file.size() - 4) != ".lpm" || file == "lpi.lpm") {
-        return false;
-    }
-    const auto stem = file.substr(0, file.size() - 4);
-    return std::all_of(stem.begin(), stem.end(), [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-               (c >= '0' && c <= '9') || c == '_' || c == '-';
-    });
-}
 
 bool window_input_fits(const MapData::Size& size) {
     constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -34,11 +25,24 @@ bool window_input_fits(const MapData::Size& size) {
 
 void DetailMaps::read_manifest() {
     entries_.clear();
-    eligible_ = 0;
+    slot_ = map_library::active_slot();
+    active_path_.clear();
     window_ = {};
     active_ = false;
     map_ = {};
     strip_ = {};
+
+    if (slot_) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, map_library::manifest);
+        map_library::Reader library(path);
+        if (library.valid()) {
+            ESP_LOGI(tag, "Detail library %c: %zu maps", slot_, library.count());
+        } else {
+            ESP_LOGW(tag, "Invalid map library in slot %c", slot_);
+            slot_ = '\0';
+        }
+    }
 
     for (const auto* path : {"/sdcard/maps/manifest.json", "/sdcard/manifest.json"}) {
         sd_maintenance::recover_map(path);
@@ -54,7 +58,7 @@ void DetailMaps::read_manifest() {
         for (const auto& item : maps) {
             const auto name = string_field(item, "file");
             const auto& bounds = field(item, "bounds");
-            if (!map_filename(name) || !bounds.is_array() || bounds.size() != 4 ||
+            if (!map_library::map_filename(name) || !bounds.is_array() || bounds.size() != 4 ||
                 !std::all_of(bounds.begin(), bounds.end(), [](const Json& value) { return value.is_number(); })) continue;
             const auto west = bounds[0].get<double>(), south = bounds[1].get<double>();
             const auto east = bounds[2].get<double>(), north = bounds[3].get<double>();
@@ -73,66 +77,93 @@ void DetailMaps::read_manifest() {
     }
 }
 
-void DetailMaps::select(const Viewport& view) {
-    const auto nw = view.world({0, 0}), se = view.world({Viewport::width, Viewport::height});
+bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Viewport& view) {
     const auto window = [&](double margin) {
         return MapWindow{view.world({-margin, -margin}),
                          view.world({Viewport::width + margin, Viewport::height + margin})};
     };
-    const auto visible = window(2); // Include strokes whose centers lie just off screen.
-    uint16_t eligible = 0;
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        const auto& entry = entries_[i];
-        // Whole-viewport coverage avoids stitching two different basemaps.
-        // Leave one world unit for the LPM2 header's coordinate rounding.
-        if (view.scale() >= entry.min_scale && view.scale() <= entry.max_scale &&
-            nw.x >= entry.west + 1 && nw.y >= entry.north + 1 &&
-            se.x <= entry.east - 1 && se.y <= entry.south - 1) eligible |= 1U << i;
+    const auto visible = window(2);
+    if (active_ && active_path_ == path && window_.contains(visible)) {
+        active_scale_ = view.scale();
+        strip_.project(view);
+        return true;
     }
-    if (eligible == eligible_ && (!eligible || window_.contains(visible))) {
-        if (active_) strip_.project(view);
-        return;
-    }
-
-    const bool was_active = active_;
-    eligible_ = eligible;
+    sd_maintenance::recover_map(path);
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
     active_ = false;
-    window_ = visible;
     map_ = {};
     strip_ = {};
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        if (!(eligible & (1U << i))) continue;
-        const auto& entry = entries_[i];
-        const std::string path = "/sdcard/maps/" + entry.file;
-        sd_maintenance::recover_map(path.c_str());
-        std::ifstream file(path, std::ios::binary);
-        if (!file) continue;
-        MapData::Size size{};
-        // Keep a small margin so a short drag can reuse the loaded geometry.
-        for (const auto& candidate : {window(16), visible}) {
-            if (!MapData::validate(file, size, &candidate)) break;
-            file.clear();
-            file.seekg(0);
-            if (!window_input_fits(size)) continue;
-            MapData next;
-            if (!next.load_window(file, candidate, size) || std::abs(next.west - entry.west) > 1 ||
-                std::abs(next.north - entry.north) > 1 || std::abs(next.west + next.width - entry.east) > 1 ||
-                std::abs(next.north + next.height - entry.south) > 1) break;
-            file.clear();
-            file.seekg(0);
-            StripMap next_strip;
-            if (!next_strip.load(next, true)) continue;
-            map_ = std::move(next);
-            strip_ = std::move(next_strip);
-            strip_.project(view);
-            window_ = candidate;
-            active_ = true;
-            ESP_LOGI(tag, "Detail window %s: %zu refs, %zu places", path.c_str(), size.point_refs, size.places);
-            memory("detail map");
-            return;
+    MapData::Size size{};
+    // Keep a small margin so a short drag can reuse the loaded geometry.
+    for (const auto& candidate : {window(16), visible}) {
+        if (!MapData::validate(file, size, &candidate)) break;
+        file.clear();
+        file.seekg(0);
+        if (!window_input_fits(size)) continue;
+        MapData next;
+        if (!next.load_window(file, candidate, size) || std::abs(next.west - bounds.nw.x) > 1 ||
+            std::abs(next.north - bounds.nw.y) > 1 ||
+            std::abs(next.west + next.width - bounds.se.x) > 1 ||
+            std::abs(next.north + next.height - bounds.se.y) > 1) break;
+        file.clear();
+        file.seekg(0);
+        StripMap next_strip;
+        if (!next_strip.load(next, true)) continue;
+        map_ = std::move(next);
+        strip_ = std::move(next_strip);
+        strip_.project(view);
+        window_ = candidate;
+        extent_ = bounds;
+        active_scale_ = view.scale();
+        active_path_ = path;
+        active_ = true;
+        ESP_LOGI(tag, "Detail window %s: %zu refs, %zu places", path, size.point_refs, size.places);
+        memory("detail map");
+        return true;
+    }
+    ESP_LOGW(tag, "Invalid detail or insufficient heap: %s (%zu refs, %zu places)",
+             path, size.point_refs, size.places);
+    return false;
+}
+
+void DetailMaps::select(const Viewport& view) {
+    const auto scale = view.scale();
+    const auto nw = view.world({0, 0}), se = view.world({Viewport::width, Viewport::height});
+    const auto covers = [&](const MapWindow& bounds) {
+        // Whole-viewport coverage avoids stitching separate maps together.
+        return nw.x >= bounds.nw.x + 1 && nw.y >= bounds.nw.y + 1 &&
+               se.x <= bounds.se.x - 1 && se.y <= bounds.se.y - 1;
+    };
+    if (active_ && active_scale_ == scale && covers(extent_) &&
+        window_.contains({view.world({-2, -2}), view.world({Viewport::width + 2, Viewport::height + 2})})) {
+        strip_.project(view);
+        return;
+    }
+    const bool was_active = active_;
+    if (slot_ && scale >= 0.185) {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, map_library::manifest);
+        map_library::Reader library(path);
+        map_library::Sheet sheet;
+        while (library.next(sheet)) {
+            if (scale * 1000 < sheet.min || scale * 1000 > sheet.max) continue;
+            const MapWindow bounds{{double(sheet.west), double(sheet.north)}, {double(sheet.east), double(sheet.south)}};
+            if (!covers(bounds)) continue;
+            std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, sheet.name);
+            if (load_sheet(path, bounds, view)) return;
         }
-        ESP_LOGW(tag, "Invalid detail or insufficient heap: %s (%zu refs, %zu places)",
-                 path.c_str(), size.point_refs, size.places);
+        if (!library.complete()) ESP_LOGW(tag, "Invalid map library in slot %c", slot_);
+    }
+    for (const auto& entry : entries_) {
+        const MapWindow bounds{{entry.west, entry.north}, {entry.east, entry.south}};
+        if (scale < entry.min_scale || scale > entry.max_scale || !covers(bounds)) continue;
+        const auto path = "/sdcard/maps/" + entry.file;
+        if (load_sheet(path.c_str(), bounds, view)) return;
     }
     if (was_active) memory("regional fallback");
+    active_ = false;
+    active_path_.clear();
+    map_ = {};
+    strip_ = {};
 }

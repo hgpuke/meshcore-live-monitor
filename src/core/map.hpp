@@ -38,6 +38,7 @@ struct MapData {
     struct Size {
         size_t point_refs = 0, places = 0;
         std::array<size_t, 5> shapes{};
+        std::array<uint32_t, 4> bounds{};
     };
     static bool validate(std::istream& stream, Size& size, const MapWindow* window = nullptr);
     bool load(std::istream& stream);

@@ -6,6 +6,7 @@
 #include "strip_map.hpp"
 #include "sd_maintenance.hpp"
 #include "detail_maps.hpp"
+#include "map_library.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -29,7 +30,7 @@
 #include <fstream>
 #include <initializer_list>
 
-extern "C" const lv_font_t map_text;
+extern "C" const lv_font_t map_text, map_text_10, map_text_14;
 
 namespace {
 constexpr char sd_root[] = "/sdcard";
@@ -52,6 +53,7 @@ DetailMaps details;
 struct PlaceLabel {
     const std::string* name;
     lv_area_t area;
+    const lv_font_t* font;
 };
 std::array<PlaceLabel, 48> place_labels;
 size_t place_label_count = 0;
@@ -244,7 +246,7 @@ esp_err_t mount_sd() {
     slot.host_id = sd_host;
     slot.gpio_cs = sd_cs;
     esp_vfs_fat_sdmmc_mount_config_t config{};
-    config.max_files = 1;
+    config.max_files = 2;  // A package manifest and one validated sheet.
     sdmmc_card_t* card = nullptr;
     const auto mounted = esp_vfs_fat_sdspi_mount(sd_root, &host, &slot, &config, &card);
     if (mounted != ESP_OK) spi_bus_free(sd_host);
@@ -255,7 +257,12 @@ void project_map();
 const char* map_credit();
 
 bool load_map() {
-    for (const auto* path : {sd_maintenance::maps_regional_map, sd_maintenance::regional_map}) {
+    char packaged[64]{};
+    if (const auto slot = map_library::active_slot()) {
+        std::snprintf(packaged, sizeof packaged, "/sdcard/maps/%c/%s", slot, map_library::regional);
+    }
+    for (const auto* path : {sd_maintenance::maps_regional_map, sd_maintenance::regional_map, static_cast<const char*>(packaged)}) {
+        if (!*path) continue;
         sd_maintenance::recover_map(path);
         std::ifstream file(path, std::ios::binary);
         if (!file) continue;
@@ -499,9 +506,9 @@ void project_map() {
     lv_text_get_size(&credit_size, map_credit(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
     const lv_area_t credit{width - 8 - credit_size.x, meshmon::Viewport::height - 18,
                            width - 1, meshmon::Viewport::height - 1};
-    const int max_tier = detail && view.scale() >= 0.4 ? 2 : 1;
-
-    for (int tier = 0; tier <= max_tier; ++tier) {
+    for (const auto tier : {0, 1, 3, 2}) {
+        if ((tier >= 2 && !detail) || (tier == 2 && view.scale() < 0.4)) continue;
+        const auto* font = tier == 0 ? &map_text_14 : tier == 1 ? &map_text : &map_text_10;
         for (const auto& place : current.places) {
             if (place.tier != tier || place_label_count == place_labels.size()) continue;
             const auto p = meshmon::map_screen_point(current, view, place.point);
@@ -512,7 +519,7 @@ void project_map() {
                 continue;
             }
             lv_point_t size{};
-            lv_text_get_size(&size, place.name.c_str(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
+            lv_text_get_size(&size, place.name.c_str(), font, 0, 0, width, LV_TEXT_FLAG_EXPAND);
             const lv_point_t offsets[] = {{x + 4, y - 8}, {x - size.x - 4, y - 8},
                                           {x - size.x / 2, y + 5}, {x - size.x / 2, y - size.y - 5}};
             for (const auto anchor : offsets) {
@@ -523,7 +530,7 @@ void project_map() {
                 if (std::any_of(place_labels.begin(), end, [&](const PlaceLabel& old) {
                         return label_overlaps(old.area, bounds, 2);
                     })) continue;
-                place_labels[place_label_count++] = {&place.name, bounds};
+                place_labels[place_label_count++] = {&place.name, bounds, font};
                 break;
             }
         }
@@ -534,10 +541,10 @@ void draw_places(lv_layer_t* layer) {
     lv_draw_label_dsc_t label;
     lv_draw_label_dsc_init(&label);
     label.color = lv_color_hex(0x192c35);
-    label.font = &map_text;
     for (size_t i = 0; i < place_label_count; ++i) {
         const auto& place = place_labels[i];
         if (!label_overlaps(place.area, layer->_clip_area)) continue;
+        label.font = place.font;
         label.text = place.name->c_str();
         lv_draw_label(layer, &label, &place.area);
     }

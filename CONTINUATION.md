@@ -38,4 +38,8 @@ ESP32 behåller högst 48 observerade spår och 12 animationer. DWARF i firmware
 
 På kortet fungerar detaljzoom, kartprestanda och Stångån i `f0eb28e`. Försvinnande spår har ännu inte kunnat reproduceras. Det nya kartpaketet återställer Roxen genom att bygga vattenpolygonerna före avrundning och klippning. Alla 28 stadsdelsnamn är prioriterade. De nio LPM2-bladen täcker tre detaljnivåer och paketet är 212 198 B. Firmwaren behåller det synliga fönstret plus en liten marginal i RAM. Beräknade 17–19 kB gäller inläst geometri, projektionscache och etiketter. Inläsningen behöver cirka 49–55 kB ledigt heap inklusive reserv. Följ `Detail window`, `projection_us` och `Timing navigation` vid nästa hårdvarutest.
 
+`8c772fc` är verifierad på kortet. `sdcard/ostergotland/` täcker 100 av 100 tätorter enligt SCB 2025 på samtliga tre detaljnivåer. Paketet är 6 165 641 B med 189 detaljblad och en regionkarta. Linköpingsbladens geometri är identisk. Det största detaljfönstret är beräknat till 20 216 B inklusive etiketter, plus cirka 15 kB för regionkartan. Vid byte behöver detaljinläsningen högst cirka 53 kB ledigt heap inklusive arbetsreserv, eller 59 kB med marginal för panorering.
+
+Det nya manifestet läses radvis. SD-underhållet överför en katalog sekventiellt till en separat plats och aktiverar den efter format- och CRC-kontroll. Första hårdvarutestet ska kontrollera komplett uppladdning, avbruten uppladdning, kartval mellan tätorter samt `Detail library`, heap och omritningstider.
+
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.

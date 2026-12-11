@@ -55,6 +55,19 @@ Tryck **Avsluta** på displayen för att stänga webbservern, läsa om uppdatera
 
 ### Detaljkartor
 
+Med ny firmware kan hela Östergötlands kartbibliotek installeras på en gång. Öppna **SD** på displayen, välj katalogen `sdcard/ostergotland/` på webbsidan och tryck **Ladda upp kartpaket**. Vänta tills paketet är aktivt och tryck sedan **Avsluta** på displayen. Kartorna väljs automatiskt. Webbservern validerar format, täckningsrektangel, storlek och CRC för alla kartfiler innan den byter aktiv katalog. Ett avbrutet försök lämnar det aktiva paketet tillgängligt. Enskilda filer kan också laddas upp som tidigare.
+
+Biblioteket bygger på SCB:s tätortsgränser för 2025 och Geofabriks OSM-utdrag. Välj SCB:s GeoPackage för 2025 och använd ett lokalt Östergötlandsutdrag från Geofabriks Sverigefil. `osmium extract --strategy smart -S types=multipolygon -b 13.45,57.22,18.05,59.42` bevarar de hela sjöpolygonerna. Kartgeneratorn använder osmium 4.4.0, pyproj 3.8.0 och Shapely 2.1.2. [SCB](https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/statistiska-tatorter/), [Geofabrik](https://download.geofabrik.de/europe/sweden.html)
+
+```bash
+python3 tools/make_map.py
+python3 tools/make_region_maps.py --scb Tatorter_2025.gpkg \
+  --pbf ostergotland.osm.pbf --osm-date 2026-12-10
+python3 tools/make_region_maps.py --scb Tatorter_2025.gpkg --verify-only
+```
+
+#### Enskilda kartblad
+
 Ladda upp alla filer från `sdcard/maps/` till **maps/** i SD-underhållet. Ladda upp `manifest.json` sist. Kartpaketet använder fönsterinläsningen i den uppdaterade firmwaren. Centrera kartan över Linköping och zooma in. Manifestet väljer ett blad som täcker hela vyn. De två högre detaljnivåerna använder överlappande blad. Firmwaren läser in geometri och ortnamn för vyn med en liten marginal och faller tillbaka till ett grövre blad vid behov.
 
 För ytterligare orter behöver kartgeneratorn Python och Shapely 2.1.2. Ange namn och avgränsning i ordningen väst, syd, öst, nord. Generatorn uppdaterar manifestet i den valda katalogen.

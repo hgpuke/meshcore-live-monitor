@@ -1,8 +1,10 @@
 #include "sd_maintenance.hpp"
 #include "core/json_fields.hpp"
+#include "map_library.hpp"
 #include "memory.hpp"
 
 #include "esp_http_server.h"
+#include "esp_rom_crc.h"
 #include "esp_timer.h"
 
 #include <algorithm>
@@ -19,8 +21,10 @@ namespace sd_maintenance {
 namespace {
 constexpr char root[] = "/sdcard";
 constexpr char maps[] = "/sdcard/maps";
-constexpr size_t path_capacity = 88;
+constexpr size_t path_capacity = 96;
 constexpr size_t block_size = 1024;
+// esp_http_server dispatches URI handlers serially.
+char io_block[block_size];
 constexpr size_t map_limit = 512 * 1024;
 constexpr size_t manifest_limit = 16 * 1024;
 constexpr size_t license_limit = 32 * 1024;
@@ -28,22 +32,28 @@ constexpr size_t license_limit = 32 * 1024;
 httpd_handle_t server = nullptr;
 std::atomic<bool> accepting{false}, replaced_map{false};
 
-enum class File { Denied, Map, Manifest, License };
+enum class File { Denied, Map, Manifest, License, Library };
+
+char package_slot(std::string_view path) {
+    if (path.size() > 7 && path.substr(0, 5) == "maps/" && path[6] == '/' &&
+        (path[5] == 'a' || path[5] == 'b')) return path[5];
+    return '\0';
+}
 
 File file_type(std::string_view path) {
+    if (package_slot(path)) {
+        const auto name = path.substr(7);
+        if (name == map_library::manifest) return File::Library;
+        if (name == map_library::license) return File::License;
+        if (name == map_library::regional) return File::Map;
+        return map_library::map_filename(name) ? File::Map : File::Denied;
+    }
     const bool in_maps = path.substr(0, 5) == "maps/";
     const auto name = in_maps ? path.substr(5) : path;
     if (name == "manifest.json") return File::Manifest;
     if (name == "MAP-LICENSE.txt" || name == "LICENSE.txt" || name == "ATTRIBUTION.txt") return File::License;
     if (name == "lpi.lpm") return File::Map;
-    if (!in_maps || name.size() < 5 || name.size() > 56 || name.substr(name.size() - 4) != ".lpm") {
-        return File::Denied;
-    }
-    const auto stem = name.substr(0, name.size() - 4);
-    return std::all_of(stem.begin(), stem.end(), [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-               (c >= '0' && c <= '9') || c == '_' || c == '-';
-    }) ? File::Map : File::Denied;
+    return in_maps && map_library::map_filename(name) ? File::Map : File::Denied;
 }
 
 bool active_map(std::string_view path) { return path == regional_map || path == maps_regional_map; }
@@ -78,6 +88,59 @@ bool replace(const char* path, const char* temp, const char* backup) {
     return true;
 }
 
+bool checksum(const char* path, map_library::FileInfo expected) {
+    FILE* file = std::fopen(path, "rb");
+    if (!file) return false;
+    uint32_t size = 0, crc = 0;
+    while (accepting && size < expected.size) {
+        const auto got = std::fread(io_block, 1, std::min<size_t>(sizeof io_block, expected.size - size), file);
+        if (!got) break;
+        size += got;
+        crc = esp_rom_crc32_le(crc, reinterpret_cast<const uint8_t*>(io_block), got);
+    }
+    const bool ok = accepting && size == expected.size && std::fgetc(file) == EOF && !std::ferror(file) && crc == expected.crc;
+    std::fclose(file);
+    return ok;
+}
+
+bool validate_library(char slot, const char* temp) {
+    map_library::Reader library(temp);
+    if (!library.valid()) return false;
+    char path[path_capacity];
+    std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::license);
+    if (!checksum(path, library.license_info())) return false;
+    std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::regional);
+    if (!checksum(path, library.regional_info())) return false;
+    {
+        std::ifstream file(path, std::ios::binary);
+        meshmon::MapData::Size size{};
+        if (!meshmon::MapData::validate(file, size) || !map_fits(size)) return false;
+    }
+    map_library::Sheet sheet;
+    while (accepting && library.next(sheet)) {
+        std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, sheet.name);
+        if (!checksum(path, sheet.file)) return false;
+        std::ifstream file(path, std::ios::binary);
+        meshmon::MapData::Size size{};
+        const std::array<uint32_t, 4> bounds{sheet.west, sheet.north, sheet.east, sheet.south};
+        if (!meshmon::MapData::validate(file, size) || size.bounds != bounds) return false;
+    }
+    return accepting && library.complete();
+}
+
+bool activate_library(char slot) {
+    constexpr char temp[] = "/sdcard/maps/active.txt.part";
+    constexpr char backup[] = "/sdcard/maps/active.txt.bak";
+    FILE* file = std::fopen(temp, "wb");
+    if (!file) return false;
+    const bool written = std::fputc(slot, file) != EOF && std::fputc('\n', file) != EOF &&
+                         std::fflush(file) == 0 && fsync(fileno(file)) == 0;
+    const bool closed = std::fclose(file) == 0;
+    if (written && closed && accepting && replace(map_library::pointer, temp, backup)) return true;
+    std::remove(temp);
+    return false;
+}
+
 bool valid_file(File type, const char* path, const char* temp) {
     if (type == File::License) return true;
     std::ifstream file(temp, std::ios::binary);
@@ -91,31 +154,89 @@ constexpr char page_start[] = R"HTML(<!doctype html><html lang="sv"><meta charse
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MeshCore SD</title>
 <style>body{font:16px system-ui;max-width:38em;margin:2em auto;padding:0 1em}li{margin:.25em 0}</style>
-<h1>SD-kort</h1><p>Välj en LPM2-karta, manifest.json eller en kartlicens.</p>
+<h1>SD-kort</h1>
+<h2>Kartpaket</h2>
+<form id="package"><label>Kartkatalog <input id="directory" type="file" webkitdirectory multiple required></label>
+<button>Ladda upp kartpaket</button></form>
+<progress id="progress" value="0" max="1" hidden></progress>
+<p id="package-status" role="status"></p>
+<h2>Enskild fil</h2>
 <form id="upload"><label>Plats <select id="dir"><option value="">SD-roten</option>
 <option value="maps/">maps/</option></select></label>
 <input id="file" type="file" required><button>Ladda upp</button></form>
 <p id="status" role="status"></p><h2>Kartfiler</h2><ul>)HTML";
 
 constexpr char page_end[] = R"HTML(</ul><script>
-const form = document.querySelector('#upload');
-const status = document.querySelector('#status');
-form.addEventListener('submit', async event => {
+const single = document.querySelector('#upload');
+const bulk = document.querySelector('#package');
+const progress = document.querySelector('#progress');
+const result = document.querySelector('#package-status');
+function busy(value) {
+  for (const button of document.querySelectorAll('form button')) button.disabled = value;
+}
+async function send(path, file) {
+  const response = await fetch('/upload?path=' + path + encodeURIComponent(file.name),
+    {method:'POST', headers:{'X-Map-Upload':'1'}, body:file});
+  const message = await response.text();
+  if (!response.ok) throw new Error(file.name + ' – ' + message);
+  return message;
+}
+single.addEventListener('submit', async event => {
   event.preventDefault();
-  const file = document.querySelector('#file').files[0];
-  const dir = document.querySelector('#dir').value;
-  const button = form.querySelector('button');
-  button.disabled = true;
+  const status = document.querySelector('#status');
+  busy(true);
   status.textContent = 'Laddar upp…';
   try {
-    const response = await fetch('/upload?path=' + dir + encodeURIComponent(file.name),
-      {method:'POST', headers:{'X-Map-Upload':'1'}, body:file});
-    status.textContent = await response.text();
-    if (response.ok) setTimeout(() => location.reload(), 700);
-  } catch {
-    status.textContent = 'Överföringen avbröts.';
+    status.textContent = await send(document.querySelector('#dir').value, document.querySelector('#file').files[0]);
+    setTimeout(() => location.reload(), 700);
+  } catch (error) {
+    status.textContent = error.message || 'Överföringen avbröts.';
   } finally {
-    button.disabled = false;
+    busy(false);
+  }
+});
+bulk.addEventListener('submit', async event => {
+  event.preventDefault();
+  const files = new Map(Array.from(document.querySelector('#directory').files, file => [file.name, file]));
+  const index = files.get('library.txt');
+  let done = 0;
+  busy(true);
+  progress.hidden = true;
+  result.textContent = 'Kontrollerar katalogen…';
+  try {
+    if (!index || index.size > 262144) throw new Error('library.txt saknas eller är för stor.');
+    const [header, ...rows] = (await index.text()).trimEnd().split(/\r?\n/);
+    const [magic, version, count, licenseBytes, , regionalBytes] = header.split(' ');
+    if (magic !== 'LPM2-LIBRARY' || version !== '2' || Number(count) !== rows.length || !rows.length) {
+      throw new Error('Ogiltigt kartmanifest.');
+    }
+    const required = [['MAP-LICENSE.txt', Number(licenseBytes)], ['lpi.lpm', Number(regionalBytes)]];
+    for (const row of rows) {
+      const fields = row.split(' ');
+      required.push([fields[0], Number(fields[7])]);
+    }
+    for (const [name, size] of required) {
+      if (files.get(name)?.size !== size) throw new Error('Filen saknas eller har fel storlek: ' + name);
+    }
+    const target = await fetch('/package', {cache:'no-store'});
+    const slot = await target.text();
+    if (!target.ok || !/^[ab]$/.test(slot)) throw new Error('Kunde inte förbereda överföringen.');
+    const path = 'maps/' + slot + '/';
+    const upload = required.map(([name]) => files.get(name)).concat(index);
+    progress.value = 0;
+    progress.max = upload.length;
+    progress.hidden = false;
+    for (const file of upload) {
+      const step = file === index ? 'Validerar och aktiverar paketet' : 'Överför ' + file.name;
+      result.textContent = done + '/' + upload.length + ' filer. ' + step + '…';
+      await send(path, file);
+      progress.value = ++done;
+    }
+    result.textContent = done + '/' + upload.length + ' filer. Kartpaketet är aktivt. Avsluta SD-underhållet på displayen.';
+  } catch (error) {
+    result.textContent = done + ' filer överförda. ' + (error.message || 'Överföringen avbröts.');
+  } finally {
+    busy(false);
   }
 });
 </script></html>)HTML";
@@ -153,6 +274,13 @@ esp_err_t list_page(httpd_req_t* request) {
     return httpd_resp_send_chunk(request, nullptr, 0);
 }
 
+esp_err_t package_target(httpd_req_t* request) {
+    if (!accepting) return ESP_FAIL;
+    const char target[]{map_library::inactive_slot(), '\0'};
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(request, target);
+}
+
 esp_err_t upload(httpd_req_t* request) {
     if (!accepting) return ESP_FAIL;
     char header[4];
@@ -161,20 +289,33 @@ esp_err_t upload(httpd_req_t* request) {
         std::string_view(header) != "1") {
         return fail(request, "403 Forbidden", "Anvand underhallssidan.");
     }
-    char query[72];
+    char query[80];
     if (httpd_req_get_url_query_str(request, query, sizeof query) != ESP_OK ||
         std::string_view(query).substr(0, 5) != "path=") {
         return fail(request, "400 Bad Request", "Ogiltig filsokvag.");
     }
     const std::string_view relative(query + 5);
     const auto type = file_type(relative);
+    const auto slot = package_slot(relative);
+    if (slot && slot != map_library::inactive_slot()) {
+        return fail(request, "409 Conflict", "Detta kartpaket ar redan aktivt. Starta en ny overforing.");
+    }
     if (type == File::Denied) return fail(request, "403 Forbidden", "Filtypen eller filsokvagen ar inte tillaten.");
-    const auto limit = type == File::Map ? map_limit : type == File::Manifest ? manifest_limit : license_limit;
+    const auto limit = type == File::Library ? map_library::max_manifest : type == File::Map ? map_limit :
+                       type == File::Manifest ? manifest_limit : license_limit;
     if (!request->content_len || request->content_len > limit) {
         return fail(request, "413 Payload Too Large", "Ogiltig filstorlek.");
     }
     if (relative.substr(0, 5) == "maps/" && mkdir(maps, 0755) != 0 && errno != EEXIST) {
         return fail(request, "500 Internal Server Error", "Kunde inte skapa maps/.");
+    }
+
+    if (slot) {
+        char directory[path_capacity];
+        std::snprintf(directory, sizeof directory, "%s/%c", maps, slot);
+        if (mkdir(directory, 0755) != 0 && errno != EEXIST) {
+            return fail(request, "500 Internal Server Error", "Kunde inte skapa paketets katalog.");
+        }
     }
 
     char path[path_capacity], temp[path_capacity + 5], backup[path_capacity + 5];
@@ -184,14 +325,13 @@ esp_err_t upload(httpd_req_t* request) {
     FILE* file = std::fopen(temp, "wb");
     if (!file) return fail(request, "500 Internal Server Error", "Kunde inte skriva till SD-kortet.");
 
-    static char block[block_size]; // esp_http_server dispatches URI handlers serially.
     size_t left = request->content_len;
     bool stored = true;
     const auto deadline = esp_timer_get_time() + 120'000'000;
     while (left && accepting && esp_timer_get_time() < deadline) {
-        const int got = httpd_req_recv(request, block, std::min(left, sizeof block));
+        const int got = httpd_req_recv(request, io_block, std::min(left, sizeof io_block));
         if (got <= 0) break;
-        if (std::fwrite(block, 1, static_cast<size_t>(got), file) != static_cast<size_t>(got)) {
+        if (std::fwrite(io_block, 1, static_cast<size_t>(got), file) != static_cast<size_t>(got)) {
             stored = false;
             break;
         }
@@ -205,15 +345,18 @@ esp_err_t upload(httpd_req_t* request) {
                       : fail(request, "500 Internal Server Error", "Fel vid skrivning till SD-kortet.");
     }
 
-    if (!valid_file(type, path, temp)) {
+    if (!(type == File::Library ? validate_library(slot, temp) : valid_file(type, path, temp))) {
         std::remove(temp);
-        return fail(request, "400 Bad Request", "Filen ar ogiltig eller kartan ryms inte i minnet.");
+        return fail(request, "400 Bad Request", "Filen ar ogiltig, paketet ar ofullstandigt eller kartan ryms inte i minnet.");
     }
     if (!accepting || !replace(path, temp, backup)) {
         std::remove(temp);
         return fail(request, "500 Internal Server Error", "Kunde inte ersatta filen.");
     }
-    if (type == File::Map || type == File::Manifest) replaced_map = true;
+    if (type == File::Library && !activate_library(slot)) {
+        return fail(request, "500 Internal Server Error", "Kunde inte aktivera paketet. Tidigare paket finns kvar.");
+    }
+    if (type == File::Library || (!slot && (type == File::Map || type == File::Manifest))) replaced_map = true;
     ESP_LOGI(tag, "SD uploaded %s (%zu B)", path, request->content_len);
     httpd_resp_set_type(request, "text/plain; charset=utf-8");
     return httpd_resp_sendstr(request, "Filen sparades.");
@@ -250,7 +393,12 @@ bool start() {
     form.uri = "/upload";
     form.method = HTTP_POST;
     form.handler = upload;
+    httpd_uri_t package{};
+    package.uri = "/package";
+    package.method = HTTP_GET;
+    package.handler = package_target;
     if (httpd_register_uri_handler(server, &page) != ESP_OK ||
+        httpd_register_uri_handler(server, &package) != ESP_OK ||
         httpd_register_uri_handler(server, &form) != ESP_OK) {
         if (httpd_stop(server) == ESP_OK) server = nullptr;
         return false;

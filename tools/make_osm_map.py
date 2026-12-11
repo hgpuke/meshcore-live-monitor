@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 from shapely import constrained_delaunay_triangles, line_merge, make_valid, union_all
-from shapely.geometry import LineString, MultiLineString, Polygon, box
+from shapely.geometry import GeometryCollection, LineString, MultiLineString, Polygon, box
 from shapely.ops import polygonize
 
 from make_map import WORLD, mercator
@@ -236,30 +236,37 @@ def segments(lines):
     return sorted(result)
 
 
-def prepare_level(data, scale, focus, overview):
+def prepare_level(data, scale, focus, overview, generalization=1, merge_areas=True):
     areas, streams, roads, rails, districts, _ = data
-    tolerance = (3.4 if overview else 2.5 if scale < 0.6 else 1.8) / scale
+    tolerance = (3.4 if overview else 2.5 if scale < 0.6 else 1.8) / scale * (1 + (generalization - 1) / 4)
 
     def area_layer(kind, pixels):
         polygons = []
         for p in areas[kind]:
-            if p.area * scale**2 < pixels:
+            if p.area * scale**2 < pixels * generalization ** (2 if kind == "woods" else 1):
                 continue
-            holes = [hole for hole in p.interiors if Polygon(hole).area * scale**2 >= 3]
+            holes = [hole for hole in p.interiors if Polygon(hole).area * scale**2 >= 3 * generalization]
             polygons.append(Polygon(p.exterior, holes))
+        if not merge_areas:
+            error = tolerance * (2.8 if kind == "woods" else 1)
+            return GeometryCollection([p.simplify(error, preserve_topology=True) for p in polygons])
         return union_all(polygons).simplify(tolerance, preserve_topology=True)
 
     def lines(items):
         return MultiLineString([line.simplify(tolerance) for line in items])
 
     green = area_layer("parks", 40 if overview else 26)
+    if not merge_areas:
+        woods = area_layer("woods", 600 if overview else 420)
+        green = GeometryCollection([green, woods])
     wet = area_layer("water", 32 if overview else 16)
     channels = lines(line for kind, name, line in streams if name.casefold() in focus
-                     or line.length * scale >= (36 if kind == "stream" else 12))
+                     or line.length * scale >= (36 if kind == "stream" else 12) * generalization)
     borders = lines(districts)
     rail = lines(line for line in rails if line.length * scale >= 5)
-    lengths = (4, 4, 7, 18, 68) if overview else (4, 4, 6, 10, 32 if scale < 0.6 else 20)
-    major = lines(line for rank, line in roads if line.length * scale >= lengths[rank])
+    lengths = (4, 4, 7, 18, 68, math.inf) if overview else (4, 4, 6, 10, 32 if scale < 0.6 else 20, 38 if scale < 0.6 else 21)
+    major = lines(line for rank, line in roads if line.length * scale >=
+                  lengths[rank] * (1 if rank <= 2 else generalization))
     return green, wet, channels, borders, rail, major
 
 
@@ -330,17 +337,21 @@ def viewport_heap(layers, labels, limits, scale, margin, resident=False):
     return int(grid.cumsum(axis=0).cumsum(axis=1).max()) + (0 if resident else 12 * 1024)
 
 
-def build_sheet(file, limits, level, labels, scale, max_scale, date, headroom):
+class SheetBudgetError(ValueError):
+    pass
+
+
+def build_sheet(file, limits, level, labels, scale, max_scale, date, headroom, verbose=True):
     west, north, east, south = map(int, limits.bounds)
     layers = layers_for(level, limits)
     labels = [place for place in labels if west <= place[2] <= east and north <= place[3] <= south]
     refs = sum(len(shape) for layer in layers for shape in layer)
     check_bytes = viewport_heap(layers, labels, limits, scale, 2)
+    if check_bytes > headroom or len(labels) > 200 or sum(map(len, layers)) > 30000:
+        raise SheetBudgetError(f"{file}: {len(labels)} labels, {check_bytes} B viewport load headroom. "
+                               "Change the detail level or increase the available heap.")
     padded_bytes = viewport_heap(layers, labels, limits, scale, 16)
     resident_bytes = viewport_heap(layers, labels, limits, scale, 16, resident=True)
-    if check_bytes > headroom or len(labels) > 200 or sum(map(len, layers)) > 30000:
-        raise ValueError(f"{file}: {len(labels)} labels, {check_bytes} B viewport load headroom. "
-                         "Change the detail level or increase the available heap.")
     binary = bytearray(struct.pack("<4sII8H", b"LPM2", west, north, east-west, south-north,
                                    *(len(group) for group in layers), len(labels)))
     for layer in layers:
@@ -354,9 +365,10 @@ def build_sheet(file, limits, level, labels, scale, max_scale, date, headroom):
     e, n = lonlat(east, north)
     entry = {"file": file, "bounds": [w, s, e, n], "min_scale": scale, "max_scale": max_scale,
              "source_date": date}
-    print(f"{file}: {len(binary)} B, {refs} refs, {len(labels)} labels, "
-          f"{resident_bytes} B resident viewport incl. labels, {check_bytes}/{padded_bytes} B viewport headroom")
-    return entry, binary
+    if verbose:
+        print(f"{file}: {len(binary)} B, {refs} refs, {len(labels)} labels, "
+              f"{resident_bytes} B resident viewport incl. labels, {check_bytes}/{padded_bytes} B viewport headroom")
+    return entry, binary, (resident_bytes, check_bytes, padded_bytes)
 
 
 def main():
@@ -410,9 +422,9 @@ def main():
     built = [build_sheet(file, bounds, level, data[-1], scale, args.max_scale, date, args.max_load_heap)
              for file, bounds, level, scale in sheets]
     output.mkdir(parents=True, exist_ok=True)
-    for entry, binary in built:
+    for entry, binary, _ in built:
         (output / entry["file"]).write_bytes(binary)
-    manifest["maps"] = other + [entry for entry, _ in built]
+    manifest["maps"] = other + [entry for entry, _, _ in built]
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     (output / "MAP-LICENSE.txt").write_text(
         "© OpenStreetMap contributors\n"

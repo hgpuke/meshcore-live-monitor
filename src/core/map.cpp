@@ -50,6 +50,7 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
         return !window || (west <= se.x && north <= se.y && east >= nw.x && south >= nw.y);
     };
     MapData::Size selected{};
+    selected.bounds = {next.west, next.north, next.west + next.width, next.north + next.height};
     const auto read_geometry = [&](auto& target, size_t layer) {
         const auto capacity = measured ? measured->shapes[layer] : shape_counts[layer];
         if (result) target.reserve(capacity);

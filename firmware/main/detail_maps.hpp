@@ -20,6 +20,10 @@ private:
     meshmon::MapData map_;
     StripMap strip_;
     meshmon::MapWindow window_{};
-    uint16_t eligible_ = 0;
+    meshmon::MapWindow extent_{};
+    double active_scale_ = 0;
+    std::string active_path_;
+    char slot_ = '\0';
+    bool load_sheet(const char* path, const meshmon::MapWindow& bounds, const meshmon::Viewport& view);
     bool active_ = false;
 };
