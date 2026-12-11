@@ -213,7 +213,7 @@ esp_err_t upload(httpd_req_t* request) {
         std::remove(temp);
         return fail(request, "500 Internal Server Error", "Kunde inte ersatta filen.");
     }
-    if (active_map(path)) replaced_map = true;
+    if (type == File::Map || type == File::Manifest) replaced_map = true;
     ESP_LOGI(tag, "SD uploaded %s (%zu B)", path, request->content_len);
     httpd_resp_set_type(request, "text/plain; charset=utf-8");
     return httpd_resp_sendstr(request, "Filen sparades.");

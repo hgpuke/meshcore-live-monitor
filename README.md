@@ -39,8 +39,8 @@ Sätt i ett FAT-formaterat microSD-kort med `lpi.lpm`, `nodes-lpi.json` och `wif
 Aktivera ESP-IDF 6.1 och kör från projektroten. CMake återanvänder LVGL 9.5.0 och JSON 3.11.2 från `deps/` eller hämtar dem. ESP-IDF:s komponenthanterare installerar ESP-MQTT 1.1.0 och libsodium 1.0.22~1.
 
 ```bash
-idf.py -C firmware -B "$PWD/build-fnk0114s-etapp5a" build
-idf.py -C firmware -B "$PWD/build-fnk0114s-etapp5a" -p /dev/ttyUSB0 flash monitor
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp5b" build
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp5b" -p /dev/ttyUSB0 flash monitor
 ```
 
 Om `touch.cal` saknas på SD-kortet startar enheten med kalibrering. Tryck med pennan mitt i vart och ett av de fyra kryssen och lyft pennan mellan dem. Prova sedan att trycka på skärmen. Välj **Spara** när markören följer pennan eller **Gor om** för att kalibrera igen. Vid nästa start läses de sparade värdena automatiskt. Dra kartan för att panorera, använd **+** och **−** för zoom och husknappen för regionvyn.
@@ -52,3 +52,15 @@ Byt port vid behov. Vid 115200 baud visar `meshmon` ledigt internt heap, störst
 Tryck **SD** på displayen och öppna IP-adressen som visas. Välj SD-roten eller `maps/` och ladda upp en fil. SD-roten tar `lpi.lpm`, `manifest.json`, `MAP-LICENSE.txt`, `LICENSE.txt` och `ATTRIBUTION.txt`. I `maps/` kan även andra LPM2-filer lagras. En giltig `maps/lpi.lpm` har företräde framför `lpi.lpm` i SD-roten.
 
 Tryck **Avsluta** på displayen för att stänga webbservern, läsa om uppdaterad karta och återansluta MQTT.
+
+### Detaljkartor
+
+Ladda upp alla tre filerna från `sdcard/maps/` till **maps/** i SD-underhållet. Centrera kartan över Linköping och zooma in. En detaljkarta används när hela vyn ryms inom täckningen och zoomintervallet i `maps/manifest.json`. Regionkartan finns kvar som reserv.
+
+För ytterligare orter behöver kartgeneratorn Python och Shapely 2.1.2. Ange namn och avgränsning i ordningen väst, syd, öst, nord. Generatorn uppdaterar manifestet i den valda katalogen.
+
+```bash
+python3 tools/make_osm_map.py --name linkoping --bbox 15.32 58.28 15.97 58.59 --output sdcard/maps
+```
+
+Använd `--overpass-json FIL` för att bygga om från ett sparat utdrag för samma område. Detaljpaketet använder LPM2 med grönområden i första fyllnadslagret, vatten i andra, vattendrag som linjeposter i tredje och järnvägar i första linjelagret. [OpenStreetMap och ODbL](https://www.openstreetmap.org/copyright)

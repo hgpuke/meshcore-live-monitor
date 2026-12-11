@@ -68,7 +68,7 @@ void fill_triangle(Pixel a, Pixel b, Pixel c, const lv_area_t& clip, Span span, 
 }
 } // namespace
 
-bool StripMap::load(MapData& map) {
+bool StripMap::load(MapData& map, bool detail) {
     std::vector<MapPoint> points;
     size_t count = 0;
     for (const auto& group : map.fill) count += group.size() * 3;
@@ -82,6 +82,7 @@ bool StripMap::load(MapData& map) {
     }), points.end());
     if (points.size() > size_t{UINT16_MAX} + 1) return false;
 
+    detail_ = detail;
     west_ = map.west;
     north_ = map.north;
     vertices_.reserve(points.size());
@@ -121,10 +122,12 @@ void StripMap::fill_strip(lv_layer_t* layer, const lv_area_t& clip, const BaseMa
 
     const auto water = lv_color_to_u16(lv_color_hex(palette.water));
     const auto land = lv_color_to_u16(lv_color_hex(palette.land));
-    for (int y = clip.y1; y <= clip.y2; ++y) span(y, clip.x1, clip.x2, water);
-    const uint16_t colors[]{land, water, land};
+    const auto background = detail_ ? land : water;
+    for (int y = clip.y1; y <= clip.y2; ++y) span(y, clip.x1, clip.x2, background);
+    const uint16_t colors[]{detail_ ? lv_color_to_u16(lv_color_hex(palette.park)) : land, water, land};
     for (size_t group = 0; group < fill_.size(); ++group) {
         for (const auto& shape : fill_[group]) {
+            if (detail_ && group == 2 && shape[1] == shape[2]) continue;
             fill_triangle(vertices_[shape[0]].screen, vertices_[shape[1]].screen, vertices_[shape[2]].screen,
                           clip, span, colors[group]);
         }
@@ -139,14 +142,19 @@ void StripMap::draw(lv_layer_t* layer, const BaseMapPalette& palette) const {
     if (clip.x1 > clip.x2 || clip.y1 > clip.y2) return;
     fill_strip(layer, clip, palette);
 
-    const uint32_t colors[]{palette.minor_road, palette.major_road};
-    for (size_t group = minor_roads_ ? 0 : 1; group < roads_.size(); ++group) {
-        for (const auto& road : roads_[group]) {
-            const auto a = vertices_[road[0]].screen, b = vertices_[road[1]].screen;
-            if (std::min(a.x, b.x) > clip.x2 + 1 || std::max(a.x, b.x) < clip.x1 - 1 ||
-                std::min(a.y, b.y) > clip.y2 + 1 || std::max(a.y, b.y) < clip.y1 - 1) continue;
-            // Keep the 1-pixel road strokes and let LVGL clip the actual segments.
-            graphics::line(layer, {double(a.x), double(a.y)}, {double(b.x), double(b.y)}, colors[group]);
+    const auto draw_segment = [&](uint16_t from, uint16_t to, uint32_t color) {
+        const auto a = vertices_[from].screen, b = vertices_[to].screen;
+        if (std::min(a.x, b.x) > clip.x2 + 1 || std::max(a.x, b.x) < clip.x1 - 1 ||
+            std::min(a.y, b.y) > clip.y2 + 1 || std::max(a.y, b.y) < clip.y1 - 1) return;
+        graphics::line(layer, {double(a.x), double(a.y)}, {double(b.x), double(b.y)}, color);
+    };
+    if (detail_) {
+        for (const auto& waterway : fill_[2]) {
+            if (waterway[1] == waterway[2]) draw_segment(waterway[0], waterway[1], palette.water);
         }
+    }
+    const uint32_t colors[]{detail_ ? palette.rail : palette.minor_road, palette.major_road};
+    for (size_t group = detail_ || minor_roads_ ? 0 : 1; group < roads_.size(); ++group) {
+        for (const auto& road : roads_[group]) draw_segment(road[0], road[1], colors[group]);
     }
 }

@@ -5,6 +5,7 @@
 #include "touch.hpp"
 #include "strip_map.hpp"
 #include "sd_maintenance.hpp"
+#include "detail_maps.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -28,6 +29,8 @@
 #include <fstream>
 #include <initializer_list>
 
+extern "C" const lv_font_t map_text;
+
 namespace {
 constexpr char sd_root[] = "/sdcard";
 constexpr char nodes_path[] = "/sdcard/nodes-lpi.json";
@@ -45,6 +48,13 @@ SemaphoreHandle_t transfer_done;
 volatile uint32_t lcd_clock_reg;
 meshmon::MapData map;
 StripMap strip_map;
+DetailMaps details;
+struct PlaceLabel {
+    const std::string* name;
+    lv_area_t area;
+};
+std::array<PlaceLabel, 48> place_labels;
+size_t place_label_count = 0;
 meshmon::Viewport view, requested_view;
 bool view_pending = false;
 int64_t navigation_started_us = 0;
@@ -241,7 +251,8 @@ esp_err_t mount_sd() {
     return mounted;
 }
 
-std::string screen_name(const std::string& name);
+void project_map();
+const char* map_credit();
 
 bool load_map() {
     for (const auto* path : {sd_maintenance::maps_regional_map, sd_maintenance::regional_map}) {
@@ -258,10 +269,6 @@ bool load_map() {
         meshmon::MapData next_map;
         StripMap next_strip;
         if (!file || !next_map.load(file) || !next_strip.load(next_map)) continue;
-        for (auto& place : next_map.places) {
-            if (place.tier < 2) place.name = screen_name(place.name);
-        }
-        next_strip.project(view);
         map = std::move(next_map);
         strip_map = std::move(next_strip);
         ESP_LOGI(tag, "Loaded %s: %zu places", path, map.places.size());
@@ -302,7 +309,8 @@ void apply_navigation() {
     if (view.scale() == requested_view.scale() && current.x == requested.x && current.y == requested.y) return;
     navigation_started_us = esp_timer_get_time();
     view = requested_view;
-    strip_map.project(view);
+    project_map();
+    lv_label_set_text_static(attribution, map_credit());
     const auto projection_us = esp_timer_get_time() - navigation_started_us;
     refresh_markers(true);
     traffic_view.navigate(view);
@@ -470,42 +478,67 @@ void render_traffic(int64_t now, live::Status status) {
     }
 }
 
-// The stock LVGL Montserrat font has no Swedish accents.
-std::string screen_name(const std::string& name) {
-    std::string result;
-    for (size_t i = 0; i < name.size(); ++i) {
-        const auto ch = static_cast<uint8_t>(name[i]);
-        if (ch != 0xc3 || i + 1 == name.size()) {
-            result += name[i];
-            continue;
-        }
-        switch (static_cast<uint8_t>(name[++i])) {
-        case 0x84: case 0x85: result += 'A'; break;
-        case 0x96: result += 'O'; break;
-        case 0xa4: case 0xa5: result += 'a'; break;
-        case 0xb6: result += 'o'; break;
-        default: result += '?'; break;
+const char* map_credit() {
+    return details.data() ? "© OpenStreetMap contributors" : "Made with Natural Earth";
+}
+
+bool label_overlaps(const lv_area_t& a, const lv_area_t& b, int pad = 0) {
+    return a.x1 <= b.x2 + pad && b.x1 <= a.x2 + pad &&
+           a.y1 <= b.y2 + pad && b.y1 <= a.y2 + pad;
+}
+
+void project_map() {
+    details.select(view);
+    const auto* detail = details.data();
+    if (!detail) strip_map.project(view);
+    const auto& current = detail ? *detail : map;
+    place_label_count = 0;
+    constexpr lv_area_t buttons{435, 6, 474, 151};
+    lv_point_t credit_size{};
+    lv_text_get_size(&credit_size, map_credit(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
+    const lv_area_t credit{width - 8 - credit_size.x, meshmon::Viewport::height - 18,
+                           width - 1, meshmon::Viewport::height - 1};
+    const int max_tier = detail && view.scale() >= 0.4 ? 2 : 1;
+
+    for (int tier = 0; tier <= max_tier; ++tier) {
+        for (const auto& place : current.places) {
+            if (place.tier != tier || place_label_count == place_labels.size()) continue;
+            const auto p = meshmon::map_screen_point(current, view, place.point);
+            const int x = std::lround(p.x), y = std::lround(p.y);
+            if (x < 0 || x >= width || y < 0 || y >= meshmon::Viewport::height) continue;
+            const auto end = place_labels.begin() + place_label_count;
+            if (std::any_of(place_labels.begin(), end, [&](const PlaceLabel& old) { return *old.name == place.name; })) {
+                continue;
+            }
+            lv_point_t size{};
+            lv_text_get_size(&size, place.name.c_str(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
+            const lv_point_t offsets[] = {{x + 4, y - 8}, {x - size.x - 4, y - 8},
+                                          {x - size.x / 2, y + 5}, {x - size.x / 2, y - size.y - 5}};
+            for (const auto anchor : offsets) {
+                const lv_area_t bounds{anchor.x, anchor.y, anchor.x + size.x - 1, anchor.y + size.y - 1};
+                if (bounds.x1 < 0 || bounds.x2 >= width ||
+                    bounds.y1 < 0 || bounds.y2 >= meshmon::Viewport::height ||
+                    label_overlaps(bounds, buttons, 2) || label_overlaps(bounds, credit, 2)) continue;
+                if (std::any_of(place_labels.begin(), end, [&](const PlaceLabel& old) {
+                        return label_overlaps(old.area, bounds, 2);
+                    })) continue;
+                place_labels[place_label_count++] = {&place.name, bounds};
+                break;
+            }
         }
     }
-    return result;
 }
 
 void draw_places(lv_layer_t* layer) {
-    const auto& clip = layer->_clip_area;
     lv_draw_label_dsc_t label;
     lv_draw_label_dsc_init(&label);
     label.color = lv_color_hex(0x192c35);
-    for (const auto& place : map.places) {
-        if (place.tier >= 2) continue;
-        const auto p = meshmon::map_screen_point(map, view, place.point);
-        const int x = std::lround(p.x) + 3, y = std::lround(p.y) - 8;
-        if (x < 0 || x > clip.x2 || y < 0 || y > clip.y2 || y + label.font->line_height < clip.y1) continue;
-        lv_point_t size{};
-        lv_text_get_size(&size, place.name.c_str(), label.font, 0, 0, width, LV_TEXT_FLAG_EXPAND);
-        if (x + size.x >= width || x + size.x < clip.x1 || y + size.y >= meshmon::Viewport::height) continue;
-        const lv_area_t area{x, y, x + size.x - 1, y + size.y - 1};
-        label.text = place.name.c_str();
-        lv_draw_label(layer, &label, &area);
+    label.font = &map_text;
+    for (size_t i = 0; i < place_label_count; ++i) {
+        const auto& place = place_labels[i];
+        if (!label_overlaps(place.area, layer->_clip_area)) continue;
+        label.text = place.name->c_str();
+        lv_draw_label(layer, &label, &place.area);
     }
 }
 
@@ -537,7 +570,7 @@ void show(const char* map_status) {
         if (!map_ready) return;
         auto* layer = lv_event_get_layer(event);
         const auto geometry_start = esp_timer_get_time();
-        strip_map.draw(layer, meshmon::light_base_map);
+        (details.data() ? details.raster() : strip_map).draw(layer, meshmon::light_base_map);
         measured.geometry_us += esp_timer_get_time() - geometry_start;
         traffic_view.draw_links(layer);
         for (size_t i = 0; i < markers_used; ++i) {
@@ -549,6 +582,7 @@ void show(const char* map_status) {
     navigation_buttons(terrain);
     attribution = lv_label_create(screen);
     lv_obj_set_style_text_color(attribution, lv_color_hex(0x192c35), 0);
+    lv_obj_set_style_text_font(attribution, &map_text, 0);
     update_map_display(map_status);
 
     const auto status_field = [&](int x) {
@@ -625,14 +659,18 @@ void close_maintenance() {
     if (stop_failed) return;
     server_ready = false;
     if (changed || !map_ready) {
+        details.read_manifest();
         if (load_map()) {
             map_ready = true;
-            update_map_display("Made with Natural Earth");
+        } else {
+            ESP_LOGW(tag, "SD reload failed; keeping the regional fallback");
+        }
+        if (map_ready) {
             navigation_started_us = esp_timer_get_time();
+            project_map();
+            update_map_display(map_credit());
             traffic_view.navigate(view);
             memory("SD map reloaded");
-        } else {
-            ESP_LOGW(tag, "SD reload failed; keeping the current view");
         }
     }
     lv_obj_delete(maintenance_panel);
@@ -662,6 +700,8 @@ extern "C" void app_main() {
     } else {
         memory("SD mounted");
         map_ready = load_map();
+        details.read_manifest();
+        if (map_ready) project_map();
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
         const bool nodes_ready = load_nodes();
         if (nodes_ready) {
@@ -670,7 +710,7 @@ extern "C" void app_main() {
             ESP_LOGW(tag, "Could not import %s", nodes_path);
         }
         memory(nodes_ready ? "node registry imported" : "node registry failed");
-        show(map_ready ? "Made with Natural Earth" : "Could not read lpi.lpm");
+        show(map_ready ? map_credit() : "Could not read lpi.lpm");
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
 

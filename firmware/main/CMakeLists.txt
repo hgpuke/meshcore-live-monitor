@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.cpp" "live.cpp" "crypto.cpp" "traffic_view.cpp" "touch.cpp" "strip_map.cpp" "sd_maintenance.cpp" "../../src/core/map.cpp" "../../src/core/registry.cpp" "../../src/core/packet.cpp" "../../src/core/traffic.cpp" "../../src/presentation/base_map.cpp" "../../src/presentation/traffic_graphics.cpp"
+    SRCS "main.cpp" "live.cpp" "crypto.cpp" "traffic_view.cpp" "touch.cpp" "strip_map.cpp" "detail_maps.cpp" "map_text.c" "sd_maintenance.cpp" "../../src/core/map.cpp" "../../src/core/registry.cpp" "../../src/core/packet.cpp" "../../src/core/traffic.cpp" "../../src/presentation/base_map.cpp" "../../src/presentation/traffic_graphics.cpp"
     INCLUDE_DIRS "../../src"
     PRIV_REQUIRES lvgl esp_lcd esp_driver_gpio esp_driver_spi esp_driver_sdspi fatfs esp_timer esp_wifi esp_netif esp_event nvs_flash mbedtls esp_http_server
 )

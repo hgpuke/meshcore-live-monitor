@@ -30,6 +30,8 @@ Vid utebliven `touch.cal` visas fyra kalibreringskryss före kartan och nätverk
 
 Före kartoptimeringen tog regional helomritning 7 402 ms, varav 6 404 ms geometri och 362 ms SPI. Inzoomat tog den 5 683 ms. Under trafik mättes 55 860 B fritt heap, 51 200 B största block och 36 772 B lägsta fria heap. Firmwaren indexerar LPM2-hörn och projicerar dem en gång per kartutsnitt. Fyllda ytor ritas direkt i samma RGB565-buffert utan trianglarnas kantlinjer. På nuvarande kartfil tillkommer cirka 2,9 kB geometridata. Helomritning använder 18 fullbreddsband med touch- och MQTT-bearbetning mellan banden. Zoomsteget är 1,50. Jämför `Timing navigation`, `projection_us` och heapvärden på kortet.
 
-Kartoptimeringen i `d863785` är godkänd på kortet och märkt `v0.2`. Etapp 5A lägger till lokalt aktiverat SD-underhåll med blockvisa, kontrollerade uppladdningar och MQTT-paus. `maps/lpi.lpm` har företräde framför rotfilen. Hårdvarutestet återstår med uppladdning, avbrott, kartomläsning, MQTT-återanslutning och seriella heapvärden.
+Kartoptimeringen i `d863785` är godkänd på kortet och märkt `v0.2`. Etapp 5A lägger till lokalt aktiverat SD-underhåll med blockvisa, kontrollerade uppladdningar och MQTT-paus. `maps/lpi.lpm` har företräde framför rotfilen. Etapp 5A och uppladdning via WiFi är godkända på kortet.
+
+Etapp 5B har en återanvändbar OSM-generator och ett uppladdningsklart Linköpingspaket i `sdcard/maps/`. Detaljkartan täcker 15,32–15,97° Ö och 58,28–58,59° N och är 6 446 B. Indexerad geometri inklusive projektionscache använder 8 106 B, med cirka 9,5 kB totalt inklusive ortnamn. Inläsningen kräver enligt den konservativa heapkontrollen minst 43 930 B fritt heap. Firmwaren behåller regionkartan och högst en detaljkarta. Kartbyte, läsbarhet och prestanda med trafik återstår att kontrollera på kortet.
 
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.
