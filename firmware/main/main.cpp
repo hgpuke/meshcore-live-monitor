@@ -4,6 +4,7 @@
 #include "traffic_view.hpp"
 #include "touch.hpp"
 #include "strip_map.hpp"
+#include "sd_maintenance.hpp"
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -29,7 +30,6 @@
 
 namespace {
 constexpr char sd_root[] = "/sdcard";
-constexpr char map_path[] = "/sdcard/lpi.lpm";
 constexpr char nodes_path[] = "/sdcard/nodes-lpi.json";
 constexpr int width = meshmon::Viewport::width, height = 320, draw_rows = 16;
 constexpr size_t draw_bytes = width * draw_rows * sizeof(uint16_t);
@@ -85,6 +85,12 @@ lv_obj_t* events_label;
 lv_obj_t* wifi_label;
 lv_obj_t* mqtt_label;
 lv_obj_t* reports_label;
+lv_obj_t* attribution;
+std::array<lv_obj_t*, 3> navigation_controls;
+bool sd_ready = false, map_ready = false;
+bool maintenance_requested = false, server_ready = false, stop_failed = false;
+lv_obj_t* maintenance_panel = nullptr;
+lv_obj_t* maintenance_info = nullptr;
 
 void delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
@@ -235,11 +241,33 @@ esp_err_t mount_sd() {
     return mounted;
 }
 
+std::string screen_name(const std::string& name);
+
 bool load_map() {
-    std::ifstream file(map_path, std::ios::binary);
-    if (!file || !map.load(file) || !strip_map.load(map)) return false;
-    strip_map.project(view);
-    return true;
+    for (const auto* path : {sd_maintenance::maps_regional_map, sd_maintenance::regional_map}) {
+        sd_maintenance::recover_map(path);
+        std::ifstream file(path, std::ios::binary);
+        if (!file) continue;
+        meshmon::MapData::Size size{};
+        if (!meshmon::MapData::validate(file, size) || !sd_maintenance::map_fits(size)) {
+            ESP_LOGW(tag, "Invalid map or insufficient heap for %s", path);
+            continue;
+        }
+        file.clear();
+        file.seekg(0);
+        meshmon::MapData next_map;
+        StripMap next_strip;
+        if (!file || !next_map.load(file) || !next_strip.load(next_map)) continue;
+        for (auto& place : next_map.places) {
+            if (place.tier < 2) place.name = screen_name(place.name);
+        }
+        next_strip.project(view);
+        map = std::move(next_map);
+        strip_map = std::move(next_strip);
+        ESP_LOGI(tag, "Loaded %s: %zu places", path, map.places.size());
+        return true;
+    }
+    return false;
 }
 
 bool load_nodes() {
@@ -282,6 +310,7 @@ void apply_navigation() {
 }
 
 void drag_map(lv_event_t* event) {
+    if (!map_ready) return;
     auto* input = lv_indev_active();
     if (!input) return;
     static lv_point_t last{};
@@ -309,31 +338,37 @@ void drag_map(lv_event_t* event) {
     view_pending = true;
 }
 
+lv_obj_t* map_button(lv_obj_t* terrain, int row, const char* text) {
+    auto* button = lv_button_create(terrain);
+    lv_obj_remove_style_all(button);
+    lv_obj_set_size(button, 34, 32);
+    lv_obj_set_pos(button, width - 42, 8 + row * 36);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0xf4f7f8), 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0xd4e5f3), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(button, 5, 0);
+    lv_obj_set_style_border_width(button, 1, 0);
+    lv_obj_set_style_border_color(button, lv_color_hex(0x9babb0), 0);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+    lv_obj_set_ext_click_area(button, 2);
+    auto* label = lv_label_create(button);
+    lv_label_set_text_static(label, text);
+    lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
+    lv_obj_center(label);
+    return button;
+}
+
 void navigation_buttons(lv_obj_t* terrain) {
     enum class Action { In, Out, Home };
     struct Control { const char* label; Action action; };
     static Control controls[] = {{"+", Action::In}, {"-", Action::Out}, {LV_SYMBOL_HOME, Action::Home}};
     for (size_t i = 0; i < std::size(controls); ++i) {
-        auto* button = lv_button_create(terrain);
-        lv_obj_remove_style_all(button);
-        lv_obj_set_size(button, 34, 32);
-        lv_obj_set_pos(button, width - 42, 8 + i * 36);
-        lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(button, lv_color_hex(0xf4f7f8), 0);
-        lv_obj_set_style_bg_color(button, lv_color_hex(0xd4e5f3), LV_STATE_PRESSED);
-        lv_obj_set_style_radius(button, 5, 0);
-        lv_obj_set_style_border_width(button, 1, 0);
-        lv_obj_set_style_border_color(button, lv_color_hex(0x9babb0), 0);
-        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
-        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
-        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
-        lv_obj_set_ext_click_area(button, 2);
-        auto* label = lv_label_create(button);
-        lv_label_set_text_static(label, controls[i].label);
-        lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
-        lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
-        lv_obj_center(label);
+        auto* button = map_button(terrain, i, controls[i].label);
+        navigation_controls[i] = button;
         const auto button_event = [](lv_event_t* event) {
             const auto* control = static_cast<const Control*>(lv_event_get_user_data(event));
             const auto code = lv_event_get_code(event);
@@ -356,6 +391,10 @@ void navigation_buttons(lv_obj_t* terrain) {
         for (const auto code : {LV_EVENT_PRESSED, LV_EVENT_PRESS_LOST, LV_EVENT_CLICKED}) {
             lv_obj_add_event_cb(button, button_event, code, &controls[i]);
         }
+    }
+    if (sd_ready) {
+        auto* sd = map_button(terrain, 3, "SD");
+        lv_obj_add_event_cb(sd, [](lv_event_t*) { maintenance_requested = true; }, LV_EVENT_CLICKED, nullptr);
     }
 }
 
@@ -470,43 +509,47 @@ void draw_places(lv_layer_t* layer) {
     }
 }
 
-void show(const char* map_status, bool map_ready) {
-    auto* screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0xf4f7f8), 0);
-    if (map_ready) {
-        auto* terrain = lv_obj_create(screen);
-        lv_obj_remove_style_all(terrain);
-        lv_obj_set_size(terrain, width, meshmon::Viewport::height);
-        lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(terrain, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(terrain, LV_OBJ_FLAG_PRESS_LOCK);
-        for (const auto code : {LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_PRESS_LOST, LV_EVENT_RELEASED}) {
-            lv_obj_add_event_cb(terrain, drag_map, code, nullptr);
-        }
-        for (auto& place : map.places) {
-            if (place.tier < 2) place.name = screen_name(place.name);
-        }
-        refresh_markers();
-        traffic_view.attach(terrain);
-        lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
-            auto* layer = lv_event_get_layer(event);
-            const auto geometry_start = esp_timer_get_time();
-            strip_map.draw(layer, meshmon::light_base_map);
-            measured.geometry_us += esp_timer_get_time() - geometry_start;
-            traffic_view.draw_links(layer);
-            for (size_t i = 0; i < markers_used; ++i) {
-                meshmon::draw_map_node(layer, markers[i].point, markers[i].role, meshmon::light_nodes);
-            }
-            traffic_view.draw_pulses(layer);
-            draw_places(layer);
-        }, LV_EVENT_DRAW_MAIN, nullptr);
-        navigation_buttons(terrain);
-    }
-    auto* attribution = lv_label_create(screen);
-    lv_label_set_text_static(attribution, map_status);
-    lv_obj_set_style_text_color(attribution, lv_color_hex(0x192c35), 0);
+void update_map_display(const char* status) {
+    lv_label_set_text_static(attribution, status);
     lv_obj_align(attribution, map_ready ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_CENTER, -8,
                  map_ready ? meshmon::Viewport::height - 16 : 0);
+    for (auto* control : navigation_controls) {
+        if (map_ready) lv_obj_remove_flag(control, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(control, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void show(const char* map_status) {
+    auto* screen = lv_screen_active();
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0xf4f7f8), 0);
+    auto* terrain = lv_obj_create(screen);
+    lv_obj_remove_style_all(terrain);
+    lv_obj_set_size(terrain, width, meshmon::Viewport::height);
+    lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(terrain, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(terrain, LV_OBJ_FLAG_PRESS_LOCK);
+    for (const auto code : {LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_PRESS_LOST, LV_EVENT_RELEASED}) {
+        lv_obj_add_event_cb(terrain, drag_map, code, nullptr);
+    }
+    refresh_markers();
+    traffic_view.attach(terrain);
+    lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
+        if (!map_ready) return;
+        auto* layer = lv_event_get_layer(event);
+        const auto geometry_start = esp_timer_get_time();
+        strip_map.draw(layer, meshmon::light_base_map);
+        measured.geometry_us += esp_timer_get_time() - geometry_start;
+        traffic_view.draw_links(layer);
+        for (size_t i = 0; i < markers_used; ++i) {
+            meshmon::draw_map_node(layer, markers[i].point, markers[i].role, meshmon::light_nodes);
+        }
+        traffic_view.draw_pulses(layer);
+        draw_places(layer);
+    }, LV_EVENT_DRAW_MAIN, nullptr);
+    navigation_buttons(terrain);
+    attribution = lv_label_create(screen);
+    lv_obj_set_style_text_color(attribution, lv_color_hex(0x192c35), 0);
+    update_map_display(map_status);
 
     const auto status_field = [&](int x) {
         auto* label = lv_label_create(screen);
@@ -528,6 +571,77 @@ void show(const char* map_status, bool map_ready) {
     map_pixels_sent = 0;
 }
 
+void update_maintenance_address() {
+    char ip[16], text[32];
+    const char* message = "Vantar pa WiFi";
+    if (stop_failed) {
+        message = "Kunde inte stoppa HTTP. Forsok igen.";
+    } else if (!server_ready) {
+        message = "Kunde inte starta HTTP";
+    } else if (live::ip_address(ip, sizeof ip)) {
+        std::snprintf(text, sizeof text, "http://%s", ip);
+        message = text;
+    }
+    if (std::string_view(lv_label_get_text(maintenance_info)) != message) {
+        lv_label_set_text(maintenance_info, message);
+        ESP_LOGI(tag, "SD web %s", message);
+    }
+}
+
+void open_maintenance() {
+    maintenance_panel = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(maintenance_panel);
+    lv_obj_remove_flag(maintenance_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(maintenance_panel, width, height);
+    lv_obj_set_style_bg_opa(maintenance_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(maintenance_panel, lv_color_hex(0xf4f7f8), 0);
+    auto* title = lv_label_create(maintenance_panel);
+    lv_label_set_text_static(title, "SD-underhall");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -55);
+    maintenance_info = lv_label_create(maintenance_panel);
+    lv_label_set_text_static(maintenance_info, "Startar...");
+    lv_obj_set_style_text_font(maintenance_info, &lv_font_montserrat_16, 0);
+    lv_obj_center(maintenance_info);
+    auto* close = lv_button_create(maintenance_panel);
+    lv_obj_set_size(close, 110, 42);
+    lv_obj_align(close, LV_ALIGN_CENTER, 0, 60);
+    auto* label = lv_label_create(close);
+    lv_label_set_text_static(label, "Avsluta");
+    lv_obj_center(label);
+    lv_obj_add_event_cb(close, [](lv_event_t*) { maintenance_requested = true; }, LV_EVENT_CLICKED, nullptr);
+    lv_refr_now(nullptr);
+
+    live::pause_mqtt(true);
+    memory("MQTT paused for SD");
+    server_ready = sd_maintenance::start();
+    update_maintenance_address();
+    memory("SD maintenance");
+}
+
+void close_maintenance() {
+    bool changed = false;
+    stop_failed = !sd_maintenance::stop(changed);
+    if (stop_failed) return;
+    server_ready = false;
+    if (changed || !map_ready) {
+        if (load_map()) {
+            map_ready = true;
+            update_map_display("Made with Natural Earth");
+            navigation_started_us = esp_timer_get_time();
+            traffic_view.navigate(view);
+            memory("SD map reloaded");
+        } else {
+            ESP_LOGW(tag, "SD reload failed; keeping the current view");
+        }
+    }
+    lv_obj_delete(maintenance_panel);
+    maintenance_panel = nullptr;
+    maintenance_info = nullptr;
+    live::pause_mqtt(false);
+    memory("SD maintenance closed");
+}
+
 } // namespace
 
 extern "C" void app_main() {
@@ -538,20 +652,16 @@ extern "C" void app_main() {
     memory("LVGL");
 
     const auto sd = mount_sd();
-    init_touch(sd == ESP_OK, lcd_bl);
+    sd_ready = sd == ESP_OK;
+    init_touch(sd_ready, lcd_bl);
     memory("touch");
     if (sd != ESP_OK) {
         ESP_LOGE(tag, "SD mount failed: %s", esp_err_to_name(sd));
         memory("SD failed");
-        show("SD mount failed", false);
+        show("SD mount failed");
     } else {
         memory("SD mounted");
-        const bool map_ready = load_map();
-        if (map_ready) {
-            ESP_LOGI(tag, "Loaded %s: %u places", map_path, static_cast<unsigned>(map.places.size()));
-        } else {
-            ESP_LOGE(tag, "Could not read LPM2 map %s", map_path);
-        }
+        map_ready = load_map();
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
         const bool nodes_ready = load_nodes();
         if (nodes_ready) {
@@ -560,15 +670,26 @@ extern "C" void app_main() {
             ESP_LOGW(tag, "Could not import %s", nodes_path);
         }
         memory(nodes_ready ? "node registry imported" : "node registry failed");
-        show(map_ready ? "Made with Natural Earth" : "Could not read lpi.lpm", map_ready);
+        show(map_ready ? "Made with Natural Earth" : "Could not read lpi.lpm");
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
 
     live::start();
     while (true) {
         lv_timer_handler();
-        apply_navigation();
+        if (maintenance_requested) {
+            maintenance_requested = false;
+            if (maintenance_panel) close_maintenance();
+            else open_maintenance();
+        }
         const auto status = live::poll();
+        if (maintenance_panel) {
+            update_maintenance_address();
+            traffic.expire(esp_timer_get_time() / 1000);
+            delay_ms(20);
+            continue;
+        }
+        apply_navigation();
         live::drain(traffic);
         const auto now = esp_timer_get_time() / 1000;
         traffic.expire(now);

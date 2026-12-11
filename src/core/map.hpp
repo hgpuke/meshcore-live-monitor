@@ -28,6 +28,8 @@ struct MapData {
     std::array<std::vector<std::array<MapPoint, 3>>, 3> fill;
     std::array<std::vector<std::array<MapPoint, 2>>, 2> roads;
     std::vector<Place> places;
+    struct Size { size_t point_refs, places; };
+    static bool validate(std::istream& stream, Size& size);
     bool load(std::istream& stream);
 };
 

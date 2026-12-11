@@ -30,4 +30,6 @@ Vid utebliven `touch.cal` visas fyra kalibreringskryss före kartan och nätverk
 
 Före kartoptimeringen tog regional helomritning 7 402 ms, varav 6 404 ms geometri och 362 ms SPI. Inzoomat tog den 5 683 ms. Under trafik mättes 55 860 B fritt heap, 51 200 B största block och 36 772 B lägsta fria heap. Firmwaren indexerar LPM2-hörn och projicerar dem en gång per kartutsnitt. Fyllda ytor ritas direkt i samma RGB565-buffert utan trianglarnas kantlinjer. På nuvarande kartfil tillkommer cirka 2,9 kB geometridata. Helomritning använder 18 fullbreddsband med touch- och MQTT-bearbetning mellan banden. Zoomsteget är 1,50. Jämför `Timing navigation`, `projection_us` och heapvärden på kortet.
 
+Kartoptimeringen i `d863785` är godkänd på kortet och märkt `v0.2`. Etapp 5A lägger till lokalt aktiverat SD-underhåll med blockvisa, kontrollerade uppladdningar och MQTT-paus. `maps/lpi.lpm` har företräde framför rotfilen. Hårdvarutestet återstår med uppladdning, avbrott, kartomläsning, MQTT-återanslutning och seriella heapvärden.
+
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.

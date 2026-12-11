@@ -39,10 +39,16 @@ Sätt i ett FAT-formaterat microSD-kort med `lpi.lpm`, `nodes-lpi.json` och `wif
 Aktivera ESP-IDF 6.1 och kör från projektroten. CMake återanvänder LVGL 9.5.0 och JSON 3.11.2 från `deps/` eller hämtar dem. ESP-IDF:s komponenthanterare installerar ESP-MQTT 1.1.0 och libsodium 1.0.22~1.
 
 ```bash
-idf.py -C firmware -B "$PWD/build-fnk0114s-etapp4" build
-idf.py -C firmware -B "$PWD/build-fnk0114s-etapp4" -p /dev/ttyUSB0 flash monitor
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp5a" build
+idf.py -C firmware -B "$PWD/build-fnk0114s-etapp5a" -p /dev/ttyUSB0 flash monitor
 ```
 
 Om `touch.cal` saknas på SD-kortet startar enheten med kalibrering. Tryck med pennan mitt i vart och ett av de fyra kryssen och lyft pennan mellan dem. Prova sedan att trycka på skärmen. Välj **Spara** när markören följer pennan eller **Gor om** för att kalibrera igen. Vid nästa start läses de sparade värdena automatiskt. Dra kartan för att panorera, använd **+** och **−** för zoom och husknappen för regionvyn.
 
 Byt port vid behov. Vid 115200 baud visar `meshmon` ledigt internt heap, största lediga interna block och lägsta interna heap i byte. Under trafik loggas mottagna rapporter, pakethändelser, länkantal, tappade meddelanden, tid per partiell omritning och skickade kartpixlar. Avsluta monitorn med **Ctrl+]**. [Freenoves pinout](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/Preface.html#gpio-pinout-table) och [kortets TFT_eSPI-konfiguration](https://github.com/Freenove/Freenove_ESP32_Display/tree/main/Libraries/FNK0114S_4.0inch_ST7796) ligger till grund för SPI-anslutningarna.
+
+### SD-underhåll via WiFi
+
+Tryck **SD** på displayen och öppna IP-adressen som visas. Välj SD-roten eller `maps/` och ladda upp en fil. SD-roten tar `lpi.lpm`, `manifest.json`, `MAP-LICENSE.txt`, `LICENSE.txt` och `ATTRIBUTION.txt`. I `maps/` kan även andra LPM2-filer lagras. En giltig `maps/lpi.lpm` har företräde framför `lpi.lpm` i SD-roten.
+
+Tryck **Avsluta** på displayen för att stänga webbservern, läsa om uppdaterad karta och återansluta MQTT.

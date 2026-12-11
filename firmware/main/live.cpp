@@ -31,7 +31,10 @@ std::atomic<Broker> broker{Broker::Down};
 std::atomic<bool> time_ready{false};
 std::atomic<uint32_t> link_generation{0}, mqtt_generation{0};
 std::atomic<uint32_t> last_wifi_failure{0}, subscription_started{0}, reports{0}, dropped{0};
-std::atomic<esp_mqtt_client_handle_t> client{nullptr};
+esp_mqtt_client_handle_t client = nullptr; // Used by the app task only.
+esp_netif_t* station = nullptr;
+std::atomic<bool> disconnect_requested{false};
+bool mqtt_paused = false;
 
 // The MQTT callback runs on the client task. Fragment state lives there.
 int subscribe_id = -1;
@@ -95,7 +98,7 @@ void on_wifi(void*, esp_event_base_t base, int32_t event, void* data) {
             ESP_LOGW(tag, "WiFi lost IPv4");
             esp_wifi_disconnect();
         }
-        if (auto mqtt = client.load()) esp_mqtt_client_disconnect(mqtt);
+        disconnect_requested = true;
     } else if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) {
         if (wifi == Link::Ready) return;
         memory("WiFi connected (IPv4)");
@@ -242,7 +245,8 @@ esp_err_t init_wifi(wifi_config_t& config) {
     if (result == ESP_OK) result = esp_netif_init();
     if (result == ESP_OK) result = esp_event_loop_create_default();
     if (result != ESP_OK) return result;
-    if (!esp_netif_create_default_wifi_sta()) return ESP_ERR_NO_MEM;
+    station = esp_netif_create_default_wifi_sta();
+    if (!station) return ESP_ERR_NO_MEM;
 
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     sntp.start = false;
@@ -290,9 +294,31 @@ void start() {
     connect_wifi();
 }
 
+void pause_mqtt(bool paused) {
+    mqtt_paused = paused;
+    if (!paused) return;
+    if (client) {
+        esp_mqtt_client_destroy(client);  // Stops and joins the MQTT task, then releases TLS.
+        client = nullptr;
+    }
+    broker = Broker::Down;
+    packet_pending = message_pending = false;
+    read.store(written.load(std::memory_order_acquire), std::memory_order_release);
+}
+
+bool ip_address(char* text, size_t capacity) {
+    esp_netif_ip_info_t info{};
+    if (!station || wifi != Link::Ready || esp_netif_get_ip_info(station, &info) != ESP_OK || !info.ip.addr) {
+        return false;
+    }
+    const int length = std::snprintf(text, capacity, IPSTR, IP2STR(&info.ip));
+    return length > 0 && static_cast<size_t>(length) < capacity;
+}
+
 Status poll() {
     static uint32_t last_mqtt_failure = 0;
     static bool mqtt_start_failed = false;
+    if (disconnect_requested.exchange(false) && client) esp_mqtt_client_disconnect(client);
     if (wifi == Link::Down) {
         const auto failure = last_wifi_failure.load();
         if (now_ms() - failure >= retry_ms) connect_wifi();
@@ -307,6 +333,7 @@ Status poll() {
     case Link::Connecting: wifi_text = "WiFi ansl."; break;
     case Link::Ready:
         wifi_text = "WiFi OK";
+        if (mqtt_paused) { mqtt_text = "MQTT paus"; break; }
         if (!time_ready) {
             mqtt_text = "MQTT: NTP";
             break;
@@ -323,7 +350,7 @@ Status poll() {
             if (state == Broker::Subscribing && now_ms() - sent >= suback_timeout_ms) {
                 if (broker.compare_exchange_strong(state, Broker::Down)) {
                     ESP_LOGW(tag, "MQTT SUBACK timeout");
-                    esp_mqtt_client_disconnect(client.load());
+                    esp_mqtt_client_disconnect(client);
                 }
             }
             switch (broker.load()) {

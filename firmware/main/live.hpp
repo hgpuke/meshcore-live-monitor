@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 
 namespace meshmon { class Traffic; }
 
@@ -14,6 +15,8 @@ struct Status {
 };
 
 void start();
+void pause_mqtt(bool paused);
+bool ip_address(char* text, size_t capacity);
 Status poll();
 void drain(meshmon::Traffic& traffic);
 

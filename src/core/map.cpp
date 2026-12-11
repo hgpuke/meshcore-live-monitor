@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <istream>
+#include <type_traits>
 
 namespace meshmon {
 namespace {
@@ -18,9 +19,7 @@ uint32_t read_le(std::istream& stream, size_t count) {
     }
     return value;
 }
-} // namespace
-
-bool MapData::load(std::istream& stream) {
+bool read_map(std::istream& stream, MapData* result, MapData::Size* size) {
     char magic[4]{};
     stream.read(magic, sizeof magic);
     if (!stream || std::string_view(magic, sizeof magic) != "LPM2") return false;
@@ -45,8 +44,12 @@ bool MapData::load(std::istream& stream) {
         return stream.good() && location.x <= next.width && location.y <= next.height;
     };
     const auto read_geometry = [&](auto& target, size_t count) {
-        target.resize(count);
-        for (auto& shape : target) for (auto& p : shape) if (!point(p)) return false;
+        if (result) target.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            typename std::decay_t<decltype(target)>::value_type shape;
+            for (auto& p : shape) if (!point(p)) return false;
+            if (result) target[i] = shape;
+        }
         return true;
     };
     for (size_t i = 0; i < next.fill.size(); ++i) {
@@ -55,21 +58,33 @@ bool MapData::load(std::istream& stream) {
     for (size_t i = 0; i < next.roads.size(); ++i) {
         if (!read_geometry(next.roads[i], shape_counts[i + next.fill.size()])) return false;
     }
-    next.places.reserve(place_count);
+    if (result) next.places.reserve(place_count);
     for (size_t i = 0; i < place_count; ++i) {
         Place place{};
         if (!point(place.point)) return false;
         place.tier = read_le(stream, 1);
         const auto length = read_le(stream, 1);
         if (!stream || place.tier > 3 || !length || length > 63) return false;
-        place.name.resize(length);
-        if (!stream.read(place.name.data(), length)) return false;
-        next.places.push_back(std::move(place));
+        char name[63];
+        if (!stream.read(name, length)) return false;
+        if (result) {
+            place.name.assign(name, length);
+            next.places.push_back(std::move(place));
+        }
     }
     if (stream.peek() != std::char_traits<char>::eof() || stream.bad()) return false;
-    *this = std::move(next);
+    if (result) *result = std::move(next);
+    if (size) {
+        size->point_refs = 3 * (shape_counts[0] + shape_counts[1] + shape_counts[2]) +
+                           2 * (shape_counts[3] + shape_counts[4]);
+        size->places = place_count;
+    }
     return true;
 }
+} // namespace
+
+bool MapData::validate(std::istream& stream, Size& size) { return read_map(stream, nullptr, &size); }
+bool MapData::load(std::istream& stream) { return read_map(stream, this, nullptr); }
 
 Point web_mercator(Position position) {
     const auto lat = std::clamp(position.lat, -85.05112878, 85.05112878) * pi / 180;
