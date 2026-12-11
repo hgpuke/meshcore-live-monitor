@@ -7,6 +7,7 @@
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
+#include "esp_clk_tree.h"
 #include "esp_lcd_io_spi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_timer.h"
@@ -14,6 +15,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "soc/spi_reg.h"
+#include "soc/spi_struct.h"
 #include "src/draw/sw/lv_draw_sw_utils.h"
 
 #include <algorithm>
@@ -32,11 +35,13 @@ constexpr size_t draw_bytes = width * draw_rows * sizeof(uint16_t);
 
 // Freenove FNK0114S TFT_eSPI setup and FNK0103 SD example.
 constexpr auto lcd_host = SPI2_HOST, sd_host = SPI3_HOST;
+constexpr uint32_t lcd_hz = 40'000'000;
 constexpr auto lcd_cs = GPIO_NUM_15, lcd_dc = GPIO_NUM_2, lcd_bl = GPIO_NUM_27;
 constexpr auto touch_cs = GPIO_NUM_33, sd_cs = GPIO_NUM_5;
 
 esp_lcd_panel_io_handle_t lcd;
 SemaphoreHandle_t transfer_done;
+volatile uint32_t lcd_clock_reg;
 meshmon::MapData map;
 meshmon::Viewport view, requested_view;
 bool view_pending = false;
@@ -56,6 +61,23 @@ struct Marker {
 std::array<Marker, node_limit> markers;
 size_t markers_used = 0;
 uint32_t map_pixels_sent = 0;
+
+struct RenderTiming {
+    uint32_t batches = 0;
+    uint32_t lvgl_us = 0, spi_us = 0, geometry_us = 0;
+    uint32_t transfers = 0, bytes = 0, max_block = 0;
+
+    void add(const RenderTiming& batch) {
+        ++batches;
+        lvgl_us += batch.lvgl_us;
+        spi_us += batch.spi_us;
+        geometry_us += batch.geometry_us;
+        transfers += batch.transfers;
+        bytes += batch.bytes;
+        max_block = std::max(max_block, batch.max_block);
+    }
+};
+RenderTiming measured;
 lv_obj_t* events_label;
 lv_obj_t* wifi_label;
 lv_obj_t* mqtt_label;
@@ -79,6 +101,9 @@ spi_bus_config_t spi_bus(gpio_num_t mosi, gpio_num_t miso, gpio_num_t clock, int
 }
 
 bool color_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* context) {
+    // Snapshot HSPI while it still has the LCD configuration, before
+    // the resistive touch device can change the shared bus clock.
+    lcd_clock_reg = SPI2.clock.val;
     BaseType_t woken = pdFALSE;
     xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(context), &woken);
     return woken == pdTRUE;
@@ -90,11 +115,10 @@ void command(uint8_t opcode, std::initializer_list<uint8_t> data = {}) {
 
 void init_display() {
     gpio_config_t outputs{};
-    outputs.pin_bit_mask = (1ULL << lcd_bl) | (1ULL << touch_cs);
+    outputs.pin_bit_mask = 1ULL << lcd_bl;
     outputs.mode = GPIO_MODE_OUTPUT;
     ESP_ERROR_CHECK(gpio_config(&outputs));
     ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 0));
-    ESP_ERROR_CHECK(gpio_set_level(touch_cs, 1));
     const auto bus = spi_bus(GPIO_NUM_13, GPIO_NUM_12, GPIO_NUM_14, draw_bytes);
     ESP_ERROR_CHECK(spi_bus_initialize(lcd_host, &bus, SPI_DMA_CH_AUTO));
     transfer_done = xSemaphoreCreateBinary();
@@ -103,13 +127,17 @@ void init_display() {
     esp_lcd_panel_io_spi_config_t io{};
     io.cs_gpio_num = lcd_cs;
     io.dc_gpio_num = lcd_dc;
-    io.pclk_hz = 40'000'000;
+    io.pclk_hz = lcd_hz;
     io.trans_queue_depth = 1;
     io.on_color_trans_done = color_done;
     io.user_ctx = transfer_done;
     io.lcd_cmd_bits = 8;
     io.lcd_param_bits = 8;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(lcd_host, &io, &lcd));
+    install_touch(lcd_host, touch_cs);
+    size_t max_transfer = 0;
+    ESP_ERROR_CHECK(spi_bus_get_max_transaction_len(lcd_host, &max_transfer));
+    ESP_LOGI(tag, "LCD SPI requested_hz=%" PRIu32 " DMA max_transaction=%zu B", lcd_hz, max_transfer);
 
     // ST7796 register sequence used by TFT_eSPI 2.5.43 in the Freenove example.
     // The board setup has no dedicated LCD reset GPIO.
@@ -142,17 +170,35 @@ void init_display() {
 void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
     const auto hi = [](int coordinate) { return static_cast<uint8_t>(coordinate >> 8); };
     const auto lo = [](int coordinate) { return static_cast<uint8_t>(coordinate); };
+    const auto commands_start = esp_timer_get_time();
     command(0x2a, {hi(area->x1), lo(area->x1), hi(area->x2), lo(area->x2)});
     command(0x2b, {hi(area->y1), lo(area->y1), hi(area->y2), lo(area->y2)});
+    measured.spi_us += esp_timer_get_time() - commands_start;
     const auto count = lv_area_get_width(area) * lv_area_get_height(area);
     if (area->y1 < meshmon::Viewport::height) {
         map_pixels_sent += lv_area_get_width(area) *
                           (std::min<int32_t>(area->y2, meshmon::Viewport::height - 1) - area->y1 + 1);
     }
     lv_draw_sw_rgb565_swap(pixels, count);
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd, 0x2c, pixels, count * sizeof(uint16_t)));
+    const auto bytes = static_cast<uint32_t>(count * sizeof(uint16_t));
+    const auto color_start = esp_timer_get_time();
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd, 0x2c, pixels, bytes));
     ESP_ERROR_CHECK(xSemaphoreTake(transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);
+    measured.spi_us += esp_timer_get_time() - color_start;
+    ++measured.transfers;
+    measured.bytes += bytes;
+    measured.max_block = std::max(measured.max_block, bytes);
     lv_display_flush_ready(display);
+}
+
+void log_lcd_clock() {
+    uint32_t apb_hz = 0;
+    ESP_ERROR_CHECK(esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_APB, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &apb_hz));
+    const auto reg = lcd_clock_reg;
+    const uint32_t pre = ((reg & SPI_CLKDIV_PRE_M) >> SPI_CLKDIV_PRE_S) + 1;
+    const uint32_t n = ((reg & SPI_CLKCNT_N_M) >> SPI_CLKCNT_N_S) + 1;
+    const uint32_t hz = (reg & SPI_CLK_EQU_SYSCLK) ? apb_hz : apb_hz / (pre * n);
+    ESP_LOGI(tag, "LCD SPI actual_hz=%" PRIu32 " at DMA completion", hz);
 }
 
 void init_lvgl() {
@@ -224,20 +270,29 @@ void apply_navigation() {
     view = requested_view;
     refresh_markers(true);
     traffic_view.navigate(view);
+    ESP_LOGI(tag, "Navigation start scale=%.4f", view.scale());
 }
 
 void drag_map(lv_event_t* event) {
     auto* input = lv_indev_active();
     if (!input) return;
     static lv_point_t last{};
-    static bool dragging = false;
-    lv_point_t point{};
-    lv_indev_get_point(input, &point);
-    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
-        last = point;
-        dragging = false;
+    static bool tracking = false, dragging = false;
+    const auto code = lv_event_get_code(event);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        tracking = false;
         return;
     }
+    lv_point_t point{};
+    lv_indev_get_point(input, &point);
+    if (code == LV_EVENT_PRESSED) {
+        last = point;
+        tracking = true;
+        dragging = false;
+        ESP_LOGI(tag, "Touch map press x=%d y=%d", int(point.x), int(point.y));
+        return;
+    }
+    if (!tracking) return;
     const auto dx = point.x - last.x, dy = point.y - last.y;
     if (std::abs(dx) + std::abs(dy) < (dragging ? 2 : 5)) return;
     dragging = true;
@@ -262,14 +317,25 @@ void navigation_buttons(lv_obj_t* terrain) {
         lv_obj_set_style_border_width(button, 1, 0);
         lv_obj_set_style_border_color(button, lv_color_hex(0x9babb0), 0);
         lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
+        lv_obj_add_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
+        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+        lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+        lv_obj_set_ext_click_area(button, 2);
         auto* label = lv_label_create(button);
         lv_label_set_text_static(label, controls[i].label);
         lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
         lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
         lv_obj_center(label);
-        lv_obj_add_event_cb(button, [](lv_event_t* event) {
+        const auto button_event = [](lv_event_t* event) {
             const auto* control = static_cast<const Control*>(lv_event_get_user_data(event));
+            const auto code = lv_event_get_code(event);
+            lv_point_t point{};
+            if (auto* input = lv_indev_active()) lv_indev_get_point(input, &point);
+            const auto* action = control->action == Action::Home ? "home" : control->label;
+            ESP_LOGI(tag, "Touch button %s %s x=%d y=%d", action,
+                     code == LV_EVENT_CLICKED ? "click" : code == LV_EVENT_PRESS_LOST ? "lost" : "press",
+                     int(point.x), int(point.y));
+            if (code != LV_EVENT_CLICKED) return;
             if (control->action == Action::Home) {
                 requested_view.reset();
             } else {
@@ -277,7 +343,10 @@ void navigation_buttons(lv_obj_t* terrain) {
                 requested_view.zoom(control->action == Action::In ? 1.25 : 0.8, center);
             }
             view_pending = true;
-        }, LV_EVENT_CLICKED, &controls[i]);
+        };
+        for (const auto code : {LV_EVENT_PRESSED, LV_EVENT_PRESS_LOST, LV_EVENT_CLICKED}) {
+            lv_obj_add_event_cb(button, button_event, code, &controls[i]);
+        }
     }
 }
 
@@ -304,19 +373,44 @@ void update_status(live::Status current, uint64_t events) {
     previous_events = events;
 }
 
+void log_render_timing(const char* type, const RenderTiming& timing, int64_t wall_ms) {
+    ESP_LOGI(tag, "%s wall_ms=%" PRId64 " batches=%" PRIu32 " lvgl_us=%" PRIu32
+             " geometry_us=%" PRIu32 " spi_us=%" PRIu32 " flushes=%" PRIu32
+             " bytes=%" PRIu32 " max_block=%" PRIu32,
+             type, wall_ms, timing.batches, timing.lvgl_us, timing.geometry_us, timing.spi_us,
+             timing.transfers, timing.bytes, timing.max_block);
+}
+
 void render_traffic(int64_t now, live::Status status) {
     static int64_t last_log = 0;
     static uint32_t batches = 0, sum_us = 0, max_us = 0;
     static uint32_t last_reports = 0;
+    static RenderTiming partial, navigation;
+    static int64_t nav_start = 0;
+    const bool navigating = traffic_view.navigating();
     if (traffic_view.advance(now)) {
+        measured = {};
         const auto start = esp_timer_get_time();
         lv_refr_now(nullptr);
         const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
+        measured.lvgl_us = elapsed - measured.spi_us;
+        if (navigating) {
+            if (!navigation.batches) nav_start = now;
+            navigation.add(measured);
+            if (!traffic_view.navigating()) {
+                log_render_timing("Timing navigation", navigation, esp_timer_get_time() / 1000 - nav_start);
+                navigation = {};
+            }
+        } else {
+            partial.add(measured);
+        }
         ++batches;
         sum_us += elapsed;
         max_us = std::max(max_us, elapsed);
     }
     if ((batches || last_reports != status.reports) && now - last_log >= 10'000) {
+        if (partial.batches) log_render_timing("Timing partial", partial, now - last_log);
+        partial = {};
         last_log = now;
         last_reports = status.reports;
         ESP_LOGI(tag, "Traffic: reports=%" PRIu32 " events=%" PRIu64 " links=%" PRIu64
@@ -379,8 +473,9 @@ void show(const char* map_status, bool map_ready) {
         lv_obj_remove_flag(terrain, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(terrain, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(terrain, LV_OBJ_FLAG_PRESS_LOCK);
-        lv_obj_add_event_cb(terrain, drag_map, LV_EVENT_PRESSED, nullptr);
-        lv_obj_add_event_cb(terrain, drag_map, LV_EVENT_PRESSING, nullptr);
+        for (const auto code : {LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_PRESS_LOST, LV_EVENT_RELEASED}) {
+            lv_obj_add_event_cb(terrain, drag_map, code, nullptr);
+        }
         for (auto& place : map.places) {
             if (place.tier < 2) place.name = screen_name(place.name);
         }
@@ -388,7 +483,9 @@ void show(const char* map_status, bool map_ready) {
         traffic_view.attach(terrain);
         lv_obj_add_event_cb(terrain, [](lv_event_t* event) {
             auto* layer = lv_event_get_layer(event);
+            const auto geometry_start = esp_timer_get_time();
             meshmon::draw_base_map(layer, map, view, meshmon::light_base_map);
+            measured.geometry_us += esp_timer_get_time() - geometry_start;
             traffic_view.draw_links(layer);
             for (size_t i = 0; i < markers_used; ++i) {
                 meshmon::draw_map_node(layer, markers[i].point, markers[i].role, meshmon::light_nodes);
@@ -420,6 +517,7 @@ void show(const char* map_status, bool map_ready) {
     lv_refr_now(nullptr);
     ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
     memory("first frame");
+    log_lcd_clock();
     map_pixels_sent = 0;
 }
 
@@ -433,6 +531,8 @@ extern "C" void app_main() {
     memory("LVGL");
 
     const auto sd = mount_sd();
+    init_touch(sd == ESP_OK, lcd_bl);
+    memory("touch");
     if (sd != ESP_OK) {
         ESP_LOGE(tag, "SD mount failed: %s", esp_err_to_name(sd));
         memory("SD failed");
@@ -457,8 +557,6 @@ extern "C" void app_main() {
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
 
-    init_touch(lcd_host, touch_cs);
-    memory("touch");
     live::start();
     while (true) {
         lv_timer_handler();
