@@ -23,11 +23,19 @@ bool map_filename(std::string_view file) {
                (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
 }
+
+bool window_input_fits(const MapData::Size& size) {
+    constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    // Raw geometry plus sorting scratch. StripMap checks exact index sizes after deduplication.
+    return heap_caps_get_free_size(caps) >= size.point_refs * 8 + size.places * 128 + 12 * 1024 &&
+           heap_caps_get_largest_free_block(caps) >= size.point_refs * 4 + 512;
+}
 } // namespace
 
 void DetailMaps::read_manifest() {
     entries_.clear();
     eligible_ = 0;
+    window_ = {};
     active_ = false;
     map_ = {};
     strip_ = {};
@@ -67,6 +75,11 @@ void DetailMaps::read_manifest() {
 
 void DetailMaps::select(const Viewport& view) {
     const auto nw = view.world({0, 0}), se = view.world({Viewport::width, Viewport::height});
+    const auto window = [&](double margin) {
+        return MapWindow{view.world({-margin, -margin}),
+                         view.world({Viewport::width + margin, Viewport::height + margin})};
+    };
+    const auto visible = window(2); // Include strokes whose centers lie just off screen.
     uint16_t eligible = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const auto& entry = entries_[i];
@@ -76,7 +89,7 @@ void DetailMaps::select(const Viewport& view) {
             nw.x >= entry.west + 1 && nw.y >= entry.north + 1 &&
             se.x <= entry.east - 1 && se.y <= entry.south - 1) eligible |= 1U << i;
     }
-    if (eligible == eligible_) {
+    if (eligible == eligible_ && (!eligible || window_.contains(visible))) {
         if (active_) strip_.project(view);
         return;
     }
@@ -84,6 +97,7 @@ void DetailMaps::select(const Viewport& view) {
     const bool was_active = active_;
     eligible_ = eligible;
     active_ = false;
+    window_ = visible;
     map_ = {};
     strip_ = {};
     for (size_t i = 0; i < entries_.size(); ++i) {
@@ -92,26 +106,33 @@ void DetailMaps::select(const Viewport& view) {
         const std::string path = "/sdcard/maps/" + entry.file;
         sd_maintenance::recover_map(path.c_str());
         std::ifstream file(path, std::ios::binary);
+        if (!file) continue;
         MapData::Size size{};
-        if (!file || !MapData::validate(file, size) || !sd_maintenance::map_fits(size)) {
-            ESP_LOGW(tag, "Detail unavailable or insufficient heap: %s", path.c_str());
-            continue;
+        // Keep a small margin so a short drag can reuse the loaded geometry.
+        for (const auto& candidate : {window(16), visible}) {
+            if (!MapData::validate(file, size, &candidate)) break;
+            file.clear();
+            file.seekg(0);
+            if (!window_input_fits(size)) continue;
+            MapData next;
+            if (!next.load_window(file, candidate, size) || std::abs(next.west - entry.west) > 1 ||
+                std::abs(next.north - entry.north) > 1 || std::abs(next.west + next.width - entry.east) > 1 ||
+                std::abs(next.north + next.height - entry.south) > 1) break;
+            file.clear();
+            file.seekg(0);
+            StripMap next_strip;
+            if (!next_strip.load(next, true)) continue;
+            map_ = std::move(next);
+            strip_ = std::move(next_strip);
+            strip_.project(view);
+            window_ = candidate;
+            active_ = true;
+            ESP_LOGI(tag, "Detail window %s: %zu refs, %zu places", path.c_str(), size.point_refs, size.places);
+            memory("detail map");
+            return;
         }
-        file.clear();
-        file.seekg(0);
-        MapData next;
-        if (!next.load(file) || std::abs(next.west - entry.west) > 1 || std::abs(next.north - entry.north) > 1 ||
-            std::abs(next.west + next.width - entry.east) > 1 ||
-            std::abs(next.north + next.height - entry.south) > 1 || !strip_.load(next, true)) {
-            ESP_LOGW(tag, "Invalid detail map or manifest coverage: %s", path.c_str());
-            continue;
-        }
-        map_ = std::move(next);
-        strip_.project(view);
-        active_ = true;
-        ESP_LOGI(tag, "Detail map %s: %zu places", path.c_str(), map_.places.size());
-        memory("detail map");
-        return;
+        ESP_LOGW(tag, "Invalid detail or insufficient heap: %s (%zu refs, %zu places)",
+                 path.c_str(), size.point_refs, size.places);
     }
     if (was_active) memory("regional fallback");
 }

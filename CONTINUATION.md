@@ -36,4 +36,6 @@ Etapp 5B är verifierad på kortet. Den uppdaterade Linköpingskartan i `sdcard/
 
 ESP32 behåller högst 48 observerade spår och 12 animationer. DWARF i firmwarebygget visar 64 B per post i stället för 96 B. Totalen ökar med 384 B. Den tidigare gränsen på åtta synliga spår per delyta är borttagen. Nya spår avvisas när bufferten är full. Avvisningar, återtagna länkpåståenden och ruttmotorns kapacitetsgräns loggas. Planerade hopp är kortvariga och neutrala. Kartprestanda, vattenlinjer och spårens uttoning återstår att kontrollera på kortet.
 
+På kortet fungerar detaljzoom, kartprestanda och Stångån i `f0eb28e`. Försvinnande spår har ännu inte kunnat reproduceras. Det nya kartpaketet återställer Roxen genom att bygga vattenpolygonerna före avrundning och klippning. Alla 28 stadsdelsnamn är prioriterade. De nio LPM2-bladen täcker tre detaljnivåer och paketet är 212 198 B. Firmwaren behåller det synliga fönstret plus en liten marginal i RAM. Beräknade 17–19 kB gäller inläst geometri, projektionscache och etiketter. Inläsningen behöver cirka 49–55 kB ledigt heap inklusive reserv. Följ `Detail window`, `projection_us` och `Timing navigation` vid nästa hårdvarutest.
+
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.

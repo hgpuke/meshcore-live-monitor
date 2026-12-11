@@ -12,6 +12,13 @@ struct Point {
     double x, y;
 };
 
+struct MapWindow {
+    Point nw, se;
+    bool contains(const MapWindow& view) const {
+        return nw.x <= view.nw.x && nw.y <= view.nw.y && se.x >= view.se.x && se.y >= view.se.y;
+    }
+};
+
 struct MapPoint {
     uint16_t x, y;
 };
@@ -28,9 +35,13 @@ struct MapData {
     std::array<std::vector<std::array<MapPoint, 3>>, 3> fill;
     std::array<std::vector<std::array<MapPoint, 2>>, 2> roads;
     std::vector<Place> places;
-    struct Size { size_t point_refs, places; };
-    static bool validate(std::istream& stream, Size& size);
+    struct Size {
+        size_t point_refs = 0, places = 0;
+        std::array<size_t, 5> shapes{};
+    };
+    static bool validate(std::istream& stream, Size& size, const MapWindow* window = nullptr);
     bool load(std::istream& stream);
+    bool load_window(std::istream& stream, const MapWindow& window, const Size& size);
 };
 
 Point web_mercator(Position position);

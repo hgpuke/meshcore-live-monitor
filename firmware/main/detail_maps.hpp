@@ -19,6 +19,7 @@ private:
     std::vector<Entry> entries_;
     meshmon::MapData map_;
     StripMap strip_;
+    meshmon::MapWindow window_{};
     uint16_t eligible_ = 0;
     bool active_ = false;
 };

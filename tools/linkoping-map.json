@@ -1,0 +1,18 @@
+{
+  "districts": [
+    "Innerstaden", "Vasastaden", "Gottfridsberg", "Ryd", "Skäggetorp", "Tornby", "Kallerstad",
+    "Stångebro", "Tallboda", "Tannefors", "Hejdegården", "Ramshäll", "Vimanshäll", "Johannelund",
+    "Hackefors", "Hjulsbro", "Ekholmen", "Ullstämma", "Vidingsjö", "Berga", "Ekkällan", "Garnisonen",
+    "Östra Valla", "Västra Valla", "Djurgården", "Lambohov", "Mjärdevi", "Jägarvallen"
+  ],
+  "anchors": {
+    "Djurgården": 330690588,
+    "Stångebro": 38228874
+  },
+  "water_relations": [7919],
+  "waterways": ["Stångån", "Kinda kanal"],
+  "detail_levels": [
+    {"grid": [2, 2], "scale": 0.4},
+    {"grid": [2, 2], "scale": 0.63}
+  ]
+}

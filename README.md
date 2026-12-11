@@ -55,7 +55,7 @@ Tryck **Avsluta** på displayen för att stänga webbservern, läsa om uppdatera
 
 ### Detaljkartor
 
-Ladda upp alla tre filerna från `sdcard/maps/` till **maps/** i SD-underhållet. Centrera kartan över Linköping och zooma in. En detaljkarta används när hela vyn ryms inom täckningen och zoomintervallet i `maps/manifest.json`. Regionkartan finns kvar som reserv.
+Ladda upp alla filer från `sdcard/maps/` till **maps/** i SD-underhållet. Ladda upp `manifest.json` sist. Kartpaketet använder fönsterinläsningen i den uppdaterade firmwaren. Centrera kartan över Linköping och zooma in. Manifestet väljer ett blad som täcker hela vyn. De två högre detaljnivåerna använder överlappande blad. Firmwaren läser in geometri och ortnamn för vyn med en liten marginal och faller tillbaka till ett grövre blad vid behov.
 
 För ytterligare orter behöver kartgeneratorn Python och Shapely 2.1.2. Ange namn och avgränsning i ordningen väst, syd, öst, nord. Generatorn uppdaterar manifestet i den valda katalogen.
 
@@ -65,4 +65,4 @@ python3 tools/make_osm_map.py --name linkoping --bbox 15.10 58.27 16.07 58.57 --
 
 Använd `--overpass-json FIL` för att bygga om från ett sparat utdrag för samma område. Detaljpaketet använder LPM2 med grönområden i första fyllnadslagret, vatten i andra, vattendrag och områdesgränser som linjeposter i tredje och järnvägar i första linjelagret. [OpenStreetMap och ODbL](https://www.openstreetmap.org/copyright)
 
-Linköpingskartan innehåller de verifierbara OSM-gränserna för Torvinge och Östra Malmskogen industriområden. Kommunens översiktsplanelager är en separat datakälla. Någon öppen licens för en komplett kommunal stadsdelsindelning kunde inte verifieras. [Kommunens lager](https://kartor.linkoping.se/arcgis/rest/services/lkkarta/lkkarta_sde_herbert_p/FeatureServer/119)
+`tools/linkoping-map.json` anger önskade stadsdelsnamn, prioriterade vattendrag och detaljnivåer. De 28 stadsdelsnamnen är kontrollerade mot kommunens förteckning. Djurgården och Stångebro använder OSM-punkter från centrum respektive sportfältet. Torvinge och Östra Malmskogen har verifierbara OSM-områdesgränser. Någon öppen licens för en komplett kommunal stadsdelsindelning kunde inte verifieras. [Kommunens förteckning](https://datavisualisering.linkoping.se/contentassets/dc029b0a4bd647a6901065cbd3f85d98/rapport_linkopings_landsbygd_i_siffror_20181203.pdf#page=14), [Djurgården](https://www.openstreetmap.org/way/330690588), [Stångebro](https://www.openstreetmap.org/way/38228874), [kommunens kartlager](https://kartor.linkoping.se/arcgis/rest/services/lkkarta/lkkarta_sde_herbert_p/FeatureServer/119)

@@ -19,7 +19,8 @@ uint32_t read_le(std::istream& stream, size_t count) {
     }
     return value;
 }
-bool read_map(std::istream& stream, MapData* result, MapData::Size* size) {
+bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
+              const MapWindow* window = nullptr, const MapData::Size* measured = nullptr) {
     char magic[4]{};
     stream.read(magic, sizeof magic);
     if (!stream || std::string_view(magic, sizeof magic) != "LPM2") return false;
@@ -43,22 +44,44 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size) {
         location.y = read_le(stream, 2);
         return stream.good() && location.x <= next.width && location.y <= next.height;
     };
-    const auto read_geometry = [&](auto& target, size_t count) {
-        if (result) target.resize(count);
-        for (size_t i = 0; i < count; ++i) {
+    const Point nw = window ? Point{window->nw.x - next.west, window->nw.y - next.north} : Point{};
+    const Point se = window ? Point{window->se.x - next.west, window->se.y - next.north} : Point{};
+    const auto intersects = [&](uint16_t west, uint16_t north, uint16_t east, uint16_t south) {
+        return !window || (west <= se.x && north <= se.y && east >= nw.x && south >= nw.y);
+    };
+    MapData::Size selected{};
+    const auto read_geometry = [&](auto& target, size_t layer) {
+        const auto capacity = measured ? measured->shapes[layer] : shape_counts[layer];
+        if (result) target.reserve(capacity);
+        for (size_t i = 0; i < shape_counts[layer]; ++i) {
             typename std::decay_t<decltype(target)>::value_type shape;
-            for (auto& p : shape) if (!point(p)) return false;
-            if (result) target[i] = shape;
+            std::array<unsigned char, std::tuple_size_v<decltype(shape)> * 4> bytes;
+            if (!stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) return false;
+            uint16_t west = UINT16_MAX, north = UINT16_MAX, east = 0, south = 0;
+            for (size_t j = 0; j < shape.size(); ++j) {
+                auto& p = shape[j];
+                p = {uint16_t(bytes[4*j] | bytes[4*j+1] << 8), uint16_t(bytes[4*j+2] | bytes[4*j+3] << 8)};
+                if (p.x > next.width || p.y > next.height) return false;
+                west = std::min(west, p.x);
+                north = std::min(north, p.y);
+                east = std::max(east, p.x);
+                south = std::max(south, p.y);
+            }
+            if (!intersects(west, north, east, south)) continue;
+            if (++selected.shapes[layer] > capacity) return false;
+            selected.point_refs += shape.size();
+            if (result) target.push_back(shape);
         }
         return true;
     };
     for (size_t i = 0; i < next.fill.size(); ++i) {
-        if (!read_geometry(next.fill[i], shape_counts[i])) return false;
+        if (!read_geometry(next.fill[i], i)) return false;
     }
     for (size_t i = 0; i < next.roads.size(); ++i) {
-        if (!read_geometry(next.roads[i], shape_counts[i + next.fill.size()])) return false;
+        if (!read_geometry(next.roads[i], i + next.fill.size())) return false;
     }
-    if (result) next.places.reserve(place_count);
+    const auto place_capacity = measured ? measured->places : place_count;
+    if (result) next.places.reserve(place_capacity);
     for (size_t i = 0; i < place_count; ++i) {
         Place place{};
         if (!point(place.point)) return false;
@@ -67,6 +90,8 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size) {
         if (!stream || place.tier > 3 || !length || length > 63) return false;
         char name[63];
         if (!stream.read(name, length)) return false;
+        if (!intersects(place.point.x, place.point.y, place.point.x, place.point.y)) continue;
+        if (++selected.places > place_capacity) return false;
         if (result) {
             place.name.assign(name, length);
             next.places.push_back(std::move(place));
@@ -74,17 +99,18 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size) {
     }
     if (stream.peek() != std::char_traits<char>::eof() || stream.bad()) return false;
     if (result) *result = std::move(next);
-    if (size) {
-        size->point_refs = 3 * (shape_counts[0] + shape_counts[1] + shape_counts[2]) +
-                           2 * (shape_counts[3] + shape_counts[4]);
-        size->places = place_count;
-    }
+    if (size) *size = selected;
     return true;
 }
 } // namespace
 
-bool MapData::validate(std::istream& stream, Size& size) { return read_map(stream, nullptr, &size); }
+bool MapData::validate(std::istream& stream, Size& size, const MapWindow* window) {
+    return read_map(stream, nullptr, &size, window);
+}
 bool MapData::load(std::istream& stream) { return read_map(stream, this, nullptr); }
+bool MapData::load_window(std::istream& stream, const MapWindow& window, const Size& size) {
+    return read_map(stream, this, nullptr, &window, &size);
+}
 
 Point web_mercator(Position position) {
     const auto lat = std::clamp(position.lat, -85.05112878, 85.05112878) * pi / 180;

@@ -12,10 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 LAYERS = {"land": 0, "water": 1, "road": 2, "highway": 3, "place": 4}
 
 
-def mercator(point):
+def mercator(point, *, quantize=True):
     lon, lat = point[:2]
-    return (round((lon + 180) * WORLD / 360),
-            round((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) * WORLD / 2))
+    x = (lon + 180) * WORLD / 360
+    y = (1 - math.asinh(math.tan(math.radians(lat))) / math.pi) * WORLD / 2
+    return (round(x), round(y)) if quantize else (x, y)
 
 
 def clip_ring(ring):
