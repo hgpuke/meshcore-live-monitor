@@ -160,6 +160,10 @@ constexpr char page_start[] = R"HTML(<!doctype html><html lang="sv"><meta charse
 <button>Ladda upp kartpaket</button></form>
 <progress id="progress" value="0" max="1" hidden></progress>
 <p id="package-status" role="status"></p>
+<h2>Diagnostik</h2>
+<form id="diagnostics"><label><input id="detail-log" type="checkbox" disabled> Detaljerad seriell logg</label>
+<button disabled>Spara</button></form>
+<p id="diagnostics-status" role="status"></p>
 <h2>Enskild fil</h2>
 <form id="upload"><label>Plats <select id="dir"><option value="">SD-roten</option>
 <option value="maps/">maps/</option></select></label>
@@ -171,8 +175,37 @@ const single = document.querySelector('#upload');
 const bulk = document.querySelector('#package');
 const progress = document.querySelector('#progress');
 const result = document.querySelector('#package-status');
+const diag = document.querySelector('#diagnostics');
+const detailLog = document.querySelector('#detail-log');
+const diagStatus = document.querySelector('#diagnostics-status');
+async function readDiagnostics() {
+  try {
+    const response = await fetch('/diagnostics', {cache:'no-store'});
+    if (!response.ok) throw new Error();
+    detailLog.checked = (await response.text()) === '1';
+    detailLog.disabled = false;
+    diag.querySelector('button').disabled = false;
+  } catch {
+    diagStatus.textContent = 'Kunde inte läsa logginställningen.';
+  }
+}
+readDiagnostics();
+diag.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = diag.querySelector('button');
+  button.disabled = true;
+  try {
+    const response = await fetch('/diagnostics', {method:'POST', headers:{'X-Map-Upload':'1'},
+      body:detailLog.checked ? '1' : '0'});
+    diagStatus.textContent = await response.text();
+  } catch {
+    diagStatus.textContent = 'Kunde inte spara logginställningen.';
+  } finally {
+    button.disabled = false;
+  }
+});
 function busy(value) {
-  for (const button of document.querySelectorAll('form button')) button.disabled = value;
+  for (const button of document.querySelectorAll('#upload button, #package button')) button.disabled = value;
 }
 async function send(path, file) {
   const response = await fetch('/upload?path=' + path + encodeURIComponent(file.name),
@@ -281,14 +314,33 @@ esp_err_t package_target(httpd_req_t* request) {
     return httpd_resp_sendstr(request, target);
 }
 
-esp_err_t upload(httpd_req_t* request) {
-    if (!accepting) return ESP_FAIL;
+bool from_maintenance_page(httpd_req_t* request) {
     char header[4];
     // Browsers require a CORS preflight to send this header from another origin.
-    if (httpd_req_get_hdr_value_str(request, "X-Map-Upload", header, sizeof header) != ESP_OK ||
-        std::string_view(header) != "1") {
-        return fail(request, "403 Forbidden", "Anvand underhallssidan.");
+    return httpd_req_get_hdr_value_str(request, "X-Map-Upload", header, sizeof header) == ESP_OK &&
+           std::string_view(header) == "1";
+}
+
+esp_err_t get_diagnostics(httpd_req_t* request) {
+    if (!accepting) return ESP_FAIL;
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(request, diagnostics::enabled() ? "1" : "0");
+}
+
+esp_err_t set_diagnostics(httpd_req_t* request) {
+    if (!accepting) return ESP_FAIL;
+    if (!from_maintenance_page(request)) return fail(request, "403 Forbidden", "Anvand underhallssidan.");
+    char value;
+    if (request->content_len != 1 || httpd_req_recv(request, &value, 1) != 1 || (value != '0' && value != '1')) {
+        return fail(request, "400 Bad Request", "Ogiltigt logglage.");
     }
+    if (!diagnostics::save(value == '1')) return fail(request, "500 Internal Server Error", "Kunde inte spara logglaget.");
+    return httpd_resp_sendstr(request, value == '1' ? "Diagnostik aktiv." : "Normal drift aktiv.");
+}
+
+esp_err_t upload(httpd_req_t* request) {
+    if (!accepting) return ESP_FAIL;
+    if (!from_maintenance_page(request)) return fail(request, "403 Forbidden", "Anvand underhallssidan.");
     char query[80];
     if (httpd_req_get_url_query_str(request, query, sizeof query) != ESP_OK ||
         std::string_view(query).substr(0, 5) != "path=") {
@@ -357,7 +409,7 @@ esp_err_t upload(httpd_req_t* request) {
         return fail(request, "500 Internal Server Error", "Kunde inte aktivera paketet. Tidigare paket finns kvar.");
     }
     if (type == File::Library || (!slot && (type == File::Map || type == File::Manifest))) replaced_map = true;
-    ESP_LOGI(tag, "SD uploaded %s (%zu B)", path, request->content_len);
+    DIAG_LOG("SD uploaded %s (%zu B)", path, request->content_len);
     httpd_resp_set_type(request, "text/plain; charset=utf-8");
     return httpd_resp_sendstr(request, "Filen sparades.");
 }
@@ -375,6 +427,13 @@ void recover_map(const char* path) {
     char backup[path_capacity + 5];
     std::snprintf(backup, sizeof backup, "%s.bak", path);
     recover_file(path, backup);
+}
+
+bool commit_staged_file(const char* path) {
+    char temp[path_capacity + 5], backup[path_capacity + 5];
+    std::snprintf(temp, sizeof temp, "%s.part", path);
+    std::snprintf(backup, sizeof backup, "%s.bak", path);
+    return replace(path, temp, backup);
 }
 
 bool start() {
@@ -397,7 +456,16 @@ bool start() {
     package.uri = "/package";
     package.method = HTTP_GET;
     package.handler = package_target;
-    if (httpd_register_uri_handler(server, &page) != ESP_OK ||
+    httpd_uri_t diag_get{};
+    diag_get.uri = "/diagnostics";
+    diag_get.method = HTTP_GET;
+    diag_get.handler = get_diagnostics;
+    httpd_uri_t diag_post = diag_get;
+    diag_post.method = HTTP_POST;
+    diag_post.handler = set_diagnostics;
+    if (httpd_register_uri_handler(server, &diag_get) != ESP_OK ||
+        httpd_register_uri_handler(server, &diag_post) != ESP_OK ||
+        httpd_register_uri_handler(server, &page) != ESP_OK ||
         httpd_register_uri_handler(server, &package) != ESP_OK ||
         httpd_register_uri_handler(server, &form) != ESP_OK) {
         if (httpd_stop(server) == ESP_OK) server = nullptr;

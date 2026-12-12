@@ -5,6 +5,7 @@
 class DetailMaps {
 public:
     void read_manifest();
+    void release();
     void select(const meshmon::Viewport& view);
     const meshmon::MapData* data() const { return active_ ? &map_ : nullptr; }
     const StripMap& raster() const { return strip_; }

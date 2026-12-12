@@ -9,6 +9,8 @@
 #include "esp_wifi.h"
 #include "mqtt_client.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #if !defined(CONFIG_MBEDTLS_HAVE_TIME_DATE) || !defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
 #error "Use the etapp 2 sdkconfig with certificate bundle and certificate date checks"
@@ -30,7 +32,9 @@ std::atomic<Link> wifi{Link::Config};
 std::atomic<Broker> broker{Broker::Down};
 std::atomic<bool> time_ready{false};
 std::atomic<uint32_t> link_generation{0}, mqtt_generation{0};
-std::atomic<uint32_t> last_wifi_failure{0}, subscription_started{0}, reports{0}, dropped{0};
+std::atomic<uint32_t> last_wifi_failure{0}, subscription_started{0}, reports{0};
+std::atomic<uint32_t> filtered{0}, queue_full{0}, oversized{0}, malformed{0}, interrupted{0}, queue_peak{0};
+std::atomic<bool> stopping{false};
 esp_mqtt_client_handle_t client = nullptr; // Used by the app task only.
 esp_netif_t* station = nullptr;
 std::atomic<bool> disconnect_requested{false};
@@ -40,6 +44,7 @@ bool mqtt_paused = false;
 int subscribe_id = -1;
 bool packet_pending = false;
 bool message_pending = false;
+int next_offset = 0;
 
 constexpr size_t queue_size = 4;
 struct Message {
@@ -101,7 +106,8 @@ void on_wifi(void*, esp_event_base_t base, int32_t event, void* data) {
         disconnect_requested = true;
     } else if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) {
         if (wifi == Link::Ready) return;
-        memory("WiFi connected (IPv4)");
+        ESP_LOGI(tag, "WiFi connected (IPv4)");
+        memory("WiFi heap");
         if (!time_ready) {
             const auto result = esp_netif_sntp_start();
             if (result != ESP_OK) ESP_LOGE(tag, "NTP start: %s", esp_err_to_name(result));
@@ -114,44 +120,62 @@ bool current_link() {
     return wifi == Link::Ready && mqtt_generation == link_generation.load();
 }
 
+void abandon_message() {
+    if (message_pending) ++interrupted;
+    packet_pending = message_pending = false;
+}
+
 void receive(const esp_mqtt_event_t& event) {
     const auto index = written.load(std::memory_order_relaxed);
     auto& message = messages[index % queue_size];
     if (event.current_data_offset == 0 && event.topic && event.topic_len > 0) {
-        packet_pending = false;
-        message_pending = false;
-        if (event.topic_len > int(message.topic.size()) || event.total_data_len <= 0 ||
-            event.total_data_len > meshmon::max_mqtt_payload) return;
+        abandon_message();
+        if (event.topic_len > int(message.topic.size())) { ++oversized; return; }
         const auto topic = meshmon::topic_type({event.topic, static_cast<size_t>(event.topic_len)});
         packet_pending = topic == meshmon::Topic::Packets && !event.retain;
-        // The SD seed and live status supply node positions. Skip bulk neighbor listings.
-        message_pending = packet_pending || topic == meshmon::Topic::Status;
-        if (message_pending && (event.total_data_len > int(message.payload.size()) ||
-                                index - read.load(std::memory_order_acquire) == queue_size)) {
-            ++dropped;
-            message_pending = false;
+        if (!packet_pending && topic != meshmon::Topic::Status) { ++filtered; return; }
+        if (event.total_data_len <= 0) {
+            ++malformed;
+            packet_pending = false;
+            return;
         }
-        if (message_pending) {
-            message.topic_size = event.topic_len;
-            message.payload_size = event.total_data_len;
-            std::memcpy(message.topic.data(), event.topic, message.topic_size);
+        if (event.total_data_len > int(message.payload.size())) {
+            ++oversized;
+        } else {
+            // Bound backpressure during a retained-status burst. Pausing MQTT can
+            // stop the wait immediately, and the established four slots stay fixed.
+            const auto deadline = esp_timer_get_time() + 200'000;
+            while (index - read.load(std::memory_order_acquire) >= queue_size && !stopping &&
+                   esp_timer_get_time() < deadline) vTaskDelay(1);
+            if (stopping) ++interrupted;
+            else if (index - read.load(std::memory_order_acquire) >= queue_size) ++queue_full;
+            else {
+                message_pending = true;
+                next_offset = 0;
+                message.topic_size = event.topic_len;
+                message.payload_size = event.total_data_len;
+                std::memcpy(message.topic.data(), event.topic, message.topic_size);
+            }
         }
     }
 
-    if (message_pending && event.data_len > 0) {
-        if (!event.data || event.current_data_offset < 0 ||
-            size_t(event.current_data_offset) > message.payload_size ||
-            size_t(event.data_len) > message.payload_size - size_t(event.current_data_offset)) {
-            ++dropped;
-            message_pending = false;
-        } else {
-            std::memcpy(message.payload.data() + event.current_data_offset, event.data, event.data_len);
+    if (message_pending) {
+        if (event.total_data_len != int(message.payload_size) || event.current_data_offset != next_offset ||
+            event.data_len < 0 || event.data_len > int(message.payload_size) - next_offset ||
+            (event.data_len && !event.data)) {
+            ++malformed;
+            packet_pending = message_pending = false;
+            return;
         }
+        if (event.data_len) std::memcpy(message.payload.data() + next_offset, event.data, event.data_len);
+        next_offset += event.data_len;
     }
-    if (event.current_data_offset + event.data_len != event.total_data_len) return;
+    if (int64_t(event.current_data_offset) + event.data_len != event.total_data_len) return;
     if (packet_pending) ++reports;
     if (message_pending) {
         message.time_ms = esp_timer_get_time() / 1000;
+        const auto depth = index + 1 - read.load(std::memory_order_acquire);
+        if (depth > queue_peak) queue_peak = depth;
         written.store(index + 1, std::memory_order_release);
     }
     packet_pending = message_pending = false;
@@ -169,7 +193,8 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
             esp_mqtt_client_disconnect(event->client);
             break;
         }
-        memory("MQTT/TLS connected");
+        DIAG_LOG("MQTT/TLS connected");
+        memory("MQTT/TLS heap");
         subscribe_id = esp_mqtt_client_subscribe(event->client, meshmon::mqtt_topic, 0);
         if (subscribe_id < 0) {
             ESP_LOGW(tag, "MQTT subscribe request failed");
@@ -186,6 +211,7 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
         auto expected = Broker::Subscribing;
         if (!broker.compare_exchange_strong(expected, granted ? Broker::Online : Broker::Down)) break;
         if (granted) {
+            ESP_LOGI(tag, "MQTT/TLS subscribed");
             memory("MQTT subscription confirmed");
         } else {
             ESP_LOGW(tag, "MQTT subscription refused");
@@ -197,7 +223,7 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
         if (current_link() && (broker == Broker::Online || broker == Broker::Subscribing)) receive(*event);
         break;
     case MQTT_EVENT_DISCONNECTED:
-        packet_pending = message_pending = false;
+        abandon_message();
         broker = Broker::Down;
         ESP_LOGI(tag, "MQTT disconnected");
         break;
@@ -296,15 +322,18 @@ void start() {
 
 void pause_mqtt(bool paused) {
     mqtt_paused = paused;
+    stopping = paused;
     if (!paused) return;
     if (client) {
         esp_mqtt_client_destroy(client);  // Stops and joins the MQTT task, then releases TLS.
         client = nullptr;
     }
     broker = Broker::Down;
-    packet_pending = message_pending = false;
-    read.store(written.load(std::memory_order_acquire), std::memory_order_release);
+    abandon_message();
 }
+
+bool tls_ready() { return wifi == Link::Ready && time_ready; }
+bool mqtt_online() { return current_link() && broker == Broker::Online; }
 
 bool ip_address(char* text, size_t capacity) {
     esp_netif_ip_info_t info{};
@@ -362,13 +391,13 @@ Status poll() {
         }
         break;
     }
-    return {wifi_text, mqtt_text, reports, dropped};
+    return {wifi_text, mqtt_text, reports, filtered, queue_full, oversized, malformed, interrupted, queue_peak};
 }
 
 void drain(meshmon::Traffic& traffic) {
     auto index = read.load(std::memory_order_relaxed);
     const auto end = written.load(std::memory_order_acquire);
-    for (int count = 0; index != end && count < 2; ++count) {
+    while (index != end) {
         const auto& message = messages[index % queue_size];
         traffic.ingest({message.topic.data(), message.topic_size},
                        {message.payload.data(), message.payload_size}, message.time_ms);

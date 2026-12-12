@@ -51,6 +51,9 @@ public:
     Identity resolve(const std::string& prefix, bool relay) const;
     const Nodes& nodes() const { return nodes_; }
     uint64_t revision() const { return revision_; }
+    size_t limit() const { return limit_; }
+    bool overflowed() const { return overflow_; }
+    void mark_overflow();
 
 private:
     void rebuild_prefixes();

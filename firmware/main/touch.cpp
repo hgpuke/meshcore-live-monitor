@@ -348,7 +348,7 @@ void install_touch(spi_host_device_t host, gpio_num_t cs) {
         ESP_LOGW(tag, "Touch init: %s", esp_err_to_name(result));
         return;
     }
-    ESP_LOGI(tag, "Touch CS=%d SPI=2500000", cs);
+    DIAG_LOG("Touch CS=%d SPI=2500000", cs);
 }
 
 void init_touch(bool sd_ready, gpio_num_t backlight) {
@@ -363,6 +363,6 @@ void init_touch(bool sd_ready, gpio_num_t backlight) {
     }
     lv_indev_set_type(input, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(input, read_touch);
-    ESP_LOGI(tag, "Touch landscape calibration=%u %u %u %u %u",
+    DIAG_LOG("Touch landscape calibration=%u %u %u %u %u",
              calibration.x0, calibration.x_span, calibration.y0, calibration.y_span, calibration.flags);
 }

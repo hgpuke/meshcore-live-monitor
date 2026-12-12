@@ -1,5 +1,4 @@
-#include "registry.hpp"
-#include "json_fields.hpp"
+#include "registry_json.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +38,29 @@ std::string public_key(std::string_view input) {
     return result;
 }
 
+Node node_from_json(const Json& row) {
+    const double ts = number_field(row, "advert_time");
+    return {public_key(string_field(row, "public_key")), string_field(row, "name"),
+            parse_role(string_field(row, "role")), position(number_field(row, "lat"), number_field(row, "lon")),
+            ts >= 0 && ts <= UINT32_MAX ? static_cast<uint32_t>(ts) : 0};
+}
+
+std::string encode_node(const Node& node) {
+    Json row = {{"public_key", node.key}, {"name", node.name},
+                {"role", roles[static_cast<size_t>(node.role)]}, {"advert_time", node.advert_time}};
+    if (node.location) {
+        row["lat"] = node.location->lat;
+        row["lon"] = node.location->lon;
+    }
+    return row.dump(-1, ' ', false, Json::error_handler_t::replace);
+}
+
+void Registry::mark_overflow() {
+    if (overflow_) return;
+    overflow_ = true;
+    ++revision_;
+}
+
 bool Registry::import(std::istream& stream) {
     // Drop unused CoreScope fields while parsing a page. Keep only the fields needed by the registry.
     const auto filter = [](int depth, Json::parse_event_t event, Json& value) {
@@ -52,18 +74,12 @@ bool Registry::import(std::istream& stream) {
     if (!rows.is_array() || rows.empty() || rows.size() > limit_) return false;
     bool valid = false;
     for (const auto& row : rows) {
-        const auto key = public_key(string_field(row, "public_key"));
-        if (key.empty()) continue;
+        auto node = node_from_json(row);
+        if (node.key.empty()) continue;
         valid = true;
-        const double ts = number_field(row, "advert_time");
-        update({key, string_field(row, "name"), parse_role(string_field(row, "role")),
-                position(number_field(row, "lat"), number_field(row, "lon")),
-                ts >= 0 && ts <= UINT32_MAX ? static_cast<uint32_t>(ts) : 0});
+        update(std::move(node));
     }
-    if (valid && field(doc, "overflow") == true && !overflow_) {
-        overflow_ = true;
-        ++revision_;
-    }
+    if (valid && field(doc, "overflow") == true) mark_overflow();
     return valid;
 }
 
@@ -71,16 +87,10 @@ void Registry::write(std::ostream& stream) const {
     // Serialize one record at a time for the cache.
     stream << "{\"overflow\":" << (overflow_ ? "true" : "false") << ",\"nodes\":[";
     bool first = true;
-    for (const auto& [key, node] : nodes_) {
+    for (const auto& entry : nodes_) {
         if (!first) stream << ',';
         first = false;
-        Json row = {{"public_key", key}, {"name", node.name},
-                    {"role", roles[static_cast<size_t>(node.role)]}, {"advert_time", node.advert_time}};
-        if (node.location) {
-            row["lat"] = node.location->lat;
-            row["lon"] = node.location->lon;
-        }
-        stream << row.dump(-1, ' ', false, Json::error_handler_t::replace);
+        stream << encode_node(entry.second);
     }
     stream << "]}\n";
 }
@@ -93,8 +103,7 @@ bool Registry::update(Node incoming, bool fill_missing) {
     const auto existing = nodes_.find(incoming.key);
     if (existing == nodes_.end()) {
         if (nodes_.size() == limit_) {
-            if (!overflow_) ++revision_;
-            overflow_ = true;
+            mark_overflow();
             return false;
         }
         const auto key = incoming.key;

@@ -58,7 +58,7 @@ void dot(lv_layer_t* layer, Point point, int radius, uint32_t color) {
 
 void TrafficView::attach(lv_obj_t* object) {
     object_ = object;
-    ESP_LOGI(tag, "Traffic slots: %zu traces, %zu animations, %zu B per entry",
+    DIAG_LOG("Traffic slots: %zu traces, %zu animations, %zu B per entry",
              traces_.size(), trails_.size(), sizeof(Stroke));
 }
 
@@ -110,7 +110,7 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
         if (trace != traces_.end() && same(*trace)) {
             damage(*trace, true);
             *trace = {};
-            ESP_LOGI(tag, "Trace withdrawn: route revised, event=%llu",
+            DIAG_LOG("Trace withdrawn: route revised, event=%llu",
                      static_cast<unsigned long long>(link.event));
         }
     }

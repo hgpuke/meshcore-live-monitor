@@ -1,5 +1,6 @@
 #include "presentation/base_map.hpp"
 #include "live.hpp"
+#include "node_refresh.hpp"
 #include "memory.hpp"
 #include "traffic_view.hpp"
 #include "touch.hpp"
@@ -34,7 +35,7 @@ extern "C" const lv_font_t map_text, map_text_10, map_text_14;
 
 namespace {
 constexpr char sd_root[] = "/sdcard";
-constexpr char nodes_path[] = "/sdcard/nodes-lpi.json";
+
 constexpr int width = meshmon::Viewport::width, height = 320, draw_rows = 16;
 constexpr size_t draw_bytes = width * draw_rows * sizeof(uint16_t);
 
@@ -60,6 +61,7 @@ size_t place_label_count = 0;
 meshmon::Viewport view, requested_view;
 bool view_pending = false;
 int64_t navigation_started_us = 0;
+int64_t detail_restore_at = 0;
 
 constexpr size_t node_limit = 144;
 meshmon::Registry registry{node_limit};
@@ -158,7 +160,7 @@ void init_display() {
     install_touch(lcd_host, touch_cs);
     size_t max_transfer = 0;
     ESP_ERROR_CHECK(spi_bus_get_max_transaction_len(lcd_host, &max_transfer));
-    ESP_LOGI(tag, "LCD SPI requested_hz=%" PRIu32 " DMA max_transaction=%zu B", lcd_hz, max_transfer);
+    DIAG_LOG("LCD SPI requested_hz=%" PRIu32 " DMA max_transaction=%zu B", lcd_hz, max_transfer);
 
     // ST7796 register sequence used by TFT_eSPI 2.5.43 in the Freenove example.
     // The board setup has no dedicated LCD reset GPIO.
@@ -219,7 +221,7 @@ void log_lcd_clock() {
     const uint32_t pre = ((reg & SPI_CLKDIV_PRE_M) >> SPI_CLKDIV_PRE_S) + 1;
     const uint32_t n = ((reg & SPI_CLKCNT_N_M) >> SPI_CLKCNT_N_S) + 1;
     const uint32_t hz = (reg & SPI_CLK_EQU_SYSCLK) ? apb_hz : apb_hz / (pre * n);
-    ESP_LOGI(tag, "LCD SPI actual_hz=%" PRIu32 " at DMA completion", hz);
+    DIAG_LOG("LCD SPI actual_hz=%" PRIu32 " at DMA completion", hz);
 }
 
 void init_lvgl() {
@@ -232,7 +234,7 @@ void init_lvgl() {
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
     lv_display_set_buffers(display, buffer, nullptr, draw_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, flush);
-    ESP_LOGI(tag, "LVGL RGB565 draw buffer: %zu B (%d rows)", draw_bytes, draw_rows);
+    DIAG_LOG("LVGL RGB565 draw buffer: %zu B (%d rows)", draw_bytes, draw_rows);
 }
 
 esp_err_t mount_sd() {
@@ -284,11 +286,6 @@ bool load_map() {
     return false;
 }
 
-bool load_nodes() {
-    std::ifstream file(nodes_path);
-    return file && registry.import(file);
-}
-
 void refresh_markers(bool reproject = false) {
     static uint64_t revision = 0;
     if (!reproject && revision == registry.revision()) return;
@@ -321,7 +318,7 @@ void apply_navigation() {
     const auto projection_us = esp_timer_get_time() - navigation_started_us;
     refresh_markers(true);
     traffic_view.navigate(view);
-    ESP_LOGI(tag, "Navigation start scale=%.4f projection_us=%" PRId64, view.scale(), projection_us);
+    DIAG_LOG("Navigation start scale=%.4f projection_us=%" PRId64, view.scale(), projection_us);
 }
 
 void drag_map(lv_event_t* event) {
@@ -341,7 +338,7 @@ void drag_map(lv_event_t* event) {
         last = point;
         tracking = true;
         dragging = false;
-        ESP_LOGI(tag, "Touch map press x=%d y=%d", int(point.x), int(point.y));
+        DIAG_LOG("Touch map press x=%d y=%d", int(point.x), int(point.y));
         return;
     }
     if (!tracking) return;
@@ -390,7 +387,7 @@ void navigation_buttons(lv_obj_t* terrain) {
             lv_point_t point{};
             if (auto* input = lv_indev_active()) lv_indev_get_point(input, &point);
             const auto* action = control->action == Action::Home ? "home" : control->label;
-            ESP_LOGI(tag, "Touch button %s %s x=%d y=%d", action,
+            DIAG_LOG("Touch button %s %s x=%d y=%d", action,
                      code == LV_EVENT_CLICKED ? "click" : code == LV_EVENT_PRESS_LOST ? "lost" : "press",
                      int(point.x), int(point.y));
             if (code != LV_EVENT_CLICKED) return;
@@ -447,8 +444,15 @@ void log_render_timing(const char* type, const RenderTiming& timing, int64_t wal
 void render_traffic(int64_t now, live::Status status) {
     static int64_t last_log = 0;
     static uint32_t batches = 0, sum_us = 0, max_us = 0;
-    static uint32_t last_reports = 0;
+    static bool was_detailed = false;
     static RenderTiming partial, navigation;
+    const bool detailed = diagnostics::enabled();
+    if (was_detailed != detailed) {
+        was_detailed = detailed;
+        partial = navigation = {};
+        batches = sum_us = max_us = map_pixels_sent = 0;
+        last_log = now;
+    }
     const bool navigating = traffic_view.navigating();
     if (traffic_view.advance(now)) {
         measured = {};
@@ -456,7 +460,9 @@ void render_traffic(int64_t now, live::Status status) {
         lv_refr_now(nullptr);
         const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
         measured.lvgl_us = elapsed - measured.spi_us;
-        if (navigating) {
+        if (!detailed) {
+            map_pixels_sent = 0;
+        } else if (navigating) {
             navigation.add(measured);
             if (!traffic_view.navigating()) {
                 log_render_timing("Timing navigation", navigation, (esp_timer_get_time() - navigation_started_us) / 1000);
@@ -465,23 +471,26 @@ void render_traffic(int64_t now, live::Status status) {
         } else {
             partial.add(measured);
         }
-        ++batches;
-        sum_us += elapsed;
-        max_us = std::max(max_us, elapsed);
+        if (detailed) {
+            ++batches;
+            sum_us += elapsed;
+            max_us = std::max(max_us, elapsed);
+        }
     }
-    if ((batches || last_reports != status.reports) && now - last_log >= 10'000) {
-        if (partial.batches) log_render_timing("Timing partial", partial, now - last_log);
+    if (now - last_log >= (detailed ? 10'000 : 300'000)) {
+        if (detailed && partial.batches) log_render_timing("Timing partial", partial, now - last_log);
         partial = {};
         last_log = now;
-        last_reports = status.reports;
-        ESP_LOGI(tag, "Traffic: reports=%" PRIu32 " events=%" PRIu64 " links=%" PRIu64
-                 " rejected=%" PRIu64 " route_capacity_drops=%" PRIu64 " dropped=%" PRIu32
-                 " nodes=%zu redraws=%" PRIu32
-                 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
-                 status.reports, traffic.stats().events, traffic.stats().links, traffic.stats().rejected,
-                 traffic.stats().link_capacity_drops, status.dropped, registry.nodes().size(), batches, batches ? sum_us / batches : 0,
-                 max_us, map_pixels_sent);
-        memory("live traffic");
+        const auto& stats = traffic.stats();
+        ESP_LOGI(tag, "Traffic: reports=%" PRIu32 " events=%" PRIu64 " filtered=%" PRIu32
+                 " queue_full=%" PRIu32 " oversized=%" PRIu32 " malformed=%" PRIu32
+                 " interrupted=%" PRIu32 " queue_peak=%" PRIu32 " rejected=%" PRIu64 " nodes=%zu",
+                 status.reports, stats.events, status.filtered, status.queue_full, status.oversized,
+                 status.malformed, status.interrupted, status.queue_peak, stats.rejected, registry.nodes().size());
+        DIAG_LOG("Traffic detail: links=%" PRIu64 " route_capacity_drops=%" PRIu64
+                 " redraws=%" PRIu32 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
+                 stats.links, stats.link_capacity_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
+        memory("live traffic", true);
         batches = sum_us = max_us = map_pixels_sent = 0;
     }
 }
@@ -496,7 +505,7 @@ bool label_overlaps(const lv_area_t& a, const lv_area_t& b, int pad = 0) {
 }
 
 void project_map() {
-    details.select(view);
+    if (!detail_restore_at) details.select(view);
     const auto* detail = details.data();
     if (!detail) strip_map.project(view);
     const auto& current = detail ? *detail : map;
@@ -655,6 +664,7 @@ void open_maintenance() {
     lv_refr_now(nullptr);
 
     live::pause_mqtt(true);
+    live::drain(traffic);
     memory("MQTT paused for SD");
     server_ready = sd_maintenance::start();
     update_maintenance_address();
@@ -688,9 +698,70 @@ void close_maintenance() {
     memory("SD maintenance closed");
 }
 
+void refresh_nodes_if_due() {
+    static int64_t next_try = 0;
+    if (!sd_ready || maintenance_panel || !live::tls_ready() || esp_timer_get_time() < next_try) return;
+    live::pause_mqtt(true);
+    live::drain(traffic);
+    ESP_LOGI(tag, "CoreScope refresh starting; MQTT paused");
+    memory("MQTT paused for HTTPS");
+
+    const auto needs_heap = [] {
+        // TLS RX alone can require a contiguous 16 KiB block. Leave room for handshake and parser allocations.
+        return heap_caps_get_largest_free_block(internal) < 20 * 1024 || heap_caps_get_free_size(internal) < 52 * 1024;
+    };
+    bool detail_released = false, region_released = false;
+    if (details.data() && needs_heap()) {
+        place_label_count = 0;
+        details.release();
+        detail_released = true;
+        memory("detail released for HTTPS");
+    }
+    if (map_ready && needs_heap()) {
+        place_label_count = 0;
+        map = {};
+        strip_map = {};
+        region_released = true;
+        memory("regional map released for HTTPS");
+    }
+
+    const bool updated = node_refresh::refresh(registry);
+    memory("CoreScope refresh finished");
+    if (region_released) {
+        map_ready = load_map();
+        if (!map_ready) ESP_LOGW(tag, "Could not restore regional map after HTTPS");
+    }
+    if (detail_released || region_released) {
+        // Give MQTT first use of newly freed contiguous blocks. Keep navigation
+        // usable on the regional map even if the broker stays offline.
+        if (detail_released && map_ready) detail_restore_at = esp_timer_get_time() + 8'000'000;
+        if (map_ready) {
+            navigation_started_us = esp_timer_get_time();
+            project_map();
+            traffic_view.navigate(view);
+        }
+        update_map_display(map_ready ? map_credit() : "Could not read lpi.lpm");
+    }
+    live::pause_mqtt(false);
+    next_try = esp_timer_get_time() + (updated ? 6LL * 60 : 15LL) * 60 * 1'000'000;
+}
+
+void restore_detail_map() {
+    if (!detail_restore_at || traffic_view.navigating() ||
+        (!live::mqtt_online() && esp_timer_get_time() < detail_restore_at)) return;
+    detail_restore_at = 0;
+    if (!map_ready) return;
+    navigation_started_us = esp_timer_get_time();
+    project_map();
+    update_map_display(map_credit());
+    traffic_view.navigate(view);
+}
+
 } // namespace
 
 extern "C" void app_main() {
+    diagnostics::load();
+    ESP_LOGI(tag, "MeshCore Live Monitor v0.4 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
     memory("boot");
     init_display();
     memory("display");
@@ -711,11 +782,11 @@ extern "C" void app_main() {
         details.read_manifest();
         if (map_ready) project_map();
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
-        const bool nodes_ready = load_nodes();
+        const bool nodes_ready = node_refresh::load_cache(registry);
         if (nodes_ready) {
-            ESP_LOGI(tag, "Loaded %s: %zu nodes", nodes_path, registry.nodes().size());
+            ESP_LOGI(tag, "Loaded %s: %zu nodes", node_refresh::cache, registry.nodes().size());
         } else {
-            ESP_LOGW(tag, "Could not import %s", nodes_path);
+            ESP_LOGW(tag, "Could not import %s", node_refresh::cache);
         }
         memory(nodes_ready ? "node registry imported" : "node registry failed");
         show(map_ready ? map_credit() : "Could not read lpi.lpm");
@@ -730,6 +801,7 @@ extern "C" void app_main() {
             if (maintenance_panel) close_maintenance();
             else open_maintenance();
         }
+        refresh_nodes_if_due();
         const auto status = live::poll();
         if (maintenance_panel) {
             update_maintenance_address();
@@ -737,6 +809,7 @@ extern "C" void app_main() {
             delay_ms(20);
             continue;
         }
+        restore_detail_map();
         apply_navigation();
         live::drain(traffic);
         const auto now = esp_timer_get_time() / 1000;

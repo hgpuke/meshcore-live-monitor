@@ -23,15 +23,18 @@ bool window_input_fits(const MapData::Size& size) {
 }
 } // namespace
 
-void DetailMaps::read_manifest() {
-    entries_.clear();
-    slot_ = map_library::active_slot();
+void DetailMaps::release() {
     active_path_.clear();
     window_ = {};
     active_ = false;
     map_ = {};
     strip_ = {};
+}
 
+void DetailMaps::read_manifest() {
+    release();
+    entries_.clear();
+    slot_ = map_library::active_slot();
     if (slot_) {
         char path[96];
         std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, map_library::manifest);
@@ -116,9 +119,10 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
         window_ = candidate;
         extent_ = bounds;
         active_scale_ = view.scale();
+        if (active_path_ != path) ESP_LOGI(tag, "Detail map: %s", path);
         active_path_ = path;
         active_ = true;
-        ESP_LOGI(tag, "Detail window %s: %zu refs, %zu places", path, size.point_refs, size.places);
+        DIAG_LOG("Detail window %s: %zu refs, %zu places", path, size.point_refs, size.places);
         memory("detail map");
         return true;
     }
@@ -161,9 +165,6 @@ void DetailMaps::select(const Viewport& view) {
         const auto path = "/sdcard/maps/" + entry.file;
         if (load_sheet(path.c_str(), bounds, view)) return;
     }
-    if (was_active) memory("regional fallback");
-    active_ = false;
-    active_path_.clear();
-    map_ = {};
-    strip_ = {};
+    if (was_active) ESP_LOGI(tag, "Regional map");
+    release();
 }
