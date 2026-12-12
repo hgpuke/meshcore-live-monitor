@@ -93,3 +93,22 @@ Spårplatsen är 40 B mot tidigare 64 B. 80 spår och 12 animationer använder 3
 Tiominutersreplay med ESP32-gränser gav fortsatt 100 länkar, med alla 83 Linuxlänkar representerade och noll ramavvisningar. De fyra CTest-testerna passerade. Xtensa-byggens stackramar är fortsatt 64 B för MQTT-dränering och 1 504 B för paketdetaljen, med 8 192 B appstack. Hårdvarutest: kallstarta med diagnostik, upprepa `!ping` i maximal Linköpingszoom, öppna Meny och nodpanelen och växla huvudvyer. Jämför heap, stackmarginal, omritningstid och separata kapacitetsräknare innan beta godkänns.
 
 Sandlådan monterar `.git` skrivskyddat. De lokala commitsen ligger i `.git-local` och kan granskas med `git --git-dir=.git-local --work-tree=. log --oneline`.
+
+## GitHub-distribution inför 1.0 Beta
+
+Publiceringsförberedelserna utgår från `9ebacbc`. Firmware, kartor och UI har
+inte ändrats. Ren Linux- och ESP32-byggning är verifierad. Vid ren
+ESP32-byggning används versionslåst LVGL med projektets `lv_conf.h` enligt
+README. `dist/v1.0-beta/` innehåller firmwarekandidat, SD-paket, licenser och
+kontrollsummor. `dist/private-preview/` har den gamla, exakta flashbilden
+och ett separat SD-paket med 109 cachelagrade noder för lokalt prov.
+Den gamla bilden innehåller en lokal användarsökväg; den publika kandidaten
+är ombyggd från samma revision med sökvägsmappning, utan hårdvarutest.
+Flashlayouten är kontrollerad mot det befintliga bygget. 189 kartblad plus
+regionkarta täcker 100 av 100 tätorter på tre detaljnivåer.
+
+Se [publiceringsinstruktionen](docs/PUBLISHING.md) för granskning,
+licensbeslut och säker export från `.git-local`. Stäm av CoreScope-tjänsten
+med Meshat. Det publika SD-paketet skapar nodcachen vid första synkning.
+Vänta på godkänt långtidstest och första installation av kandidaten före
+betatagg och GitHub-publicering.

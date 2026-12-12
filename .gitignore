@@ -2,8 +2,36 @@
 /build*/
 /captures/
 /data/
-/*.bundle
 /deps/
 __pycache__/
 /firmware/managed_components/
 wifi.txt
+
+# Local releases, private development state and captures
+/dist/
+/NEXT_TASK.md
+*.log
+*.jsonl
+*.pcap
+*.pcapng
+*.bin
+*.bundle
+/.venv*/
+/venv*/
+.env
+.env.*
+!.env.example
+*.py[cod]
+/firmware/build*/
+/firmware/sdkconfig*
+!/firmware/sdkconfig.defaults
+
+# Per-device settings, caches and SD history
+wifi.txt.*
+touch.cal
+nodes-lpi.json
+nodes-lpi.json.*
+chat6.*
+pk6.*
+/sdcard/MAP-LICENSE.txt
+/sdcard/lpi.lpm
