@@ -171,3 +171,38 @@ med den nya koden. Firmware byggd och alla fyra befintliga tester godkända.
 Flasha från `build-fnk0114s-urban` och ladda upp samma paket från
 `build-urban-maps/ostergotland/`. Exakt ledigt heap vid det tidigare
 hårdvaruavslaget är okänt.
+
+## Tätortslager och detaljheap efter hårdvarutestet
+
+Provarkivets 192 filer stämmer med katalogen och manifestet. Basgeometrin
+matchar 1.0-betakandidaten i alla 190 LPM2-filer. 181 filer innehåller URB1.
+De nio övriga täcker utsnitt utan tätortsgeometri i sin detaljnivå. Regionbladet
+är 38 063 B med CRC32 `546d6e98` och 100 tätortsgrupper. Vid uppstart och
+efter SD-underhåll loggas aktiv slot och regional CRC. Kartbyten loggar
+om den valda filen innehåller URB1, även om en äldre detaljkarta används.
+
+I Espressifs QEMU gick data genom ESP32:s FatFs och den vanliga
+RGB565-remsrenderingen. Park och vatten behölls över tätortsytor på
+detaljblad. Ett injicerat avslag på den valfria 6 KiB-segmentallokeringen
+tömde både ytor och cirklar i förra versionen. Nu överlever cirklarna.
+Med det felet injicerat räknades 97 ritade cirklar i regionprovet och
+19 i detaljprovet i båda teman. Diagnostik visar `Settlements loaded`
+och `Settlements rendered` för varje omritat utsnitt. Serien från kortet
+angav varken aktiv CRC eller projektionsfel, så den exakta orsaken till
+det tomma lagret på kortet återstår att bekräfta.
+
+Tätortstrianglarna gick aldrig in i detaljkartans geometriindex. Jämfört
+med betakandidaten tillkom dock cirka 2,7 kB för regionala ortnamn
+och upp till 6 KiB för ett cachat tätortsutsnitt. De släpps före en ny
+detaljinläsning. Regionnamnen läses separat när reservkartan åter behövs.
+Förkontrollen räknar nu kartans indata och indexfaser var för sig och
+behåller 12 KiB arbetsreserv. Indexen ersätter rågeometrin före
+allokering av projektionscache. Det gamla indexmeddelandet mätte fritt
+heap efter att punktbufferten redan frigjorts. Nya loggar fångar värdet
+vid avslaget. Tre provutsnitt på de rapporterade bladen gick att indexera
+med 36 464–36 496 B fritt och 19 456 B största block i QEMU. Firmware byggd
+och alla fyra CTest-tester godkända.
+
+Flasha från `build-fnk0114s-urban`. Kontrollera `regional CRC=546d6e98`,
+`(URB1)` och antalen i diagnostiken. Samma provpaket kan ligga kvar på
+SD-kortet. Publiceringspaketet väntar på hårdvarugodkännande.

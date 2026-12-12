@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cinttypes>
 #include <cstdio>
 #include <fstream>
 #include <new>
@@ -35,7 +36,8 @@ void DetailMaps::read_manifest() {
         std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, map_library::manifest);
         map_library::Reader library(path);
         if (library.valid()) {
-            ESP_LOGI(tag, "Detail library %c: %zu maps", slot_, library.count());
+            ESP_LOGI(tag, "Detail library %c: %zu maps, regional CRC=%08" PRIx32,
+                     slot_, library.count(), library.regional_info().crc);
         } else {
             ESP_LOGW(tag, "Invalid map library in slot %c", slot_);
             slot_ = '\0';
@@ -75,7 +77,8 @@ void DetailMaps::read_manifest() {
     }
 }
 
-bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Viewport& view) try {
+bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Viewport& view,
+                            MapData& region, UrbanMap& urban) try {
     const auto window = [&](double margin) {
         return MapWindow{view.world({-margin, -margin}),
                          view.world({Viewport::width + margin, Viewport::height + margin})};
@@ -87,50 +90,48 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
         return true;
     }
     sd_maintenance::recover_map(path);
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        ESP_LOGW(tag, "Detail map could not be opened: %s", path);
-        return false;
-    }
+    // Both are rebuilt for the selected view. Keep the regional geometry and
+    // its source offsets so falling back only has to reread the labels.
+    urban.release();
+    std::vector<Place>{}.swap(region.places);
     active_ = false;
     map_ = {};
     strip_ = {};
     MapData::Size size{};
-    size_t need_free = 0, need_block = 0;
+    StripMap::HeapCheck heap{};
     // Keep a small margin so a short drag can reuse the loaded geometry.
     for (const int margin : {16, 2}) {
         const auto candidate = window(margin);
+        std::ifstream file(path, std::ios::binary);
+        if (!file) {
+            ESP_LOGW(tag, "Detail map could not be opened: %s", path);
+            return false;
+        }
         if (!MapData::validate(file, size, &candidate) || std::abs(size.bounds[0] - bounds.nw.x) > 1 ||
             std::abs(size.bounds[1] - bounds.nw.y) > 1 || std::abs(size.bounds[2] - bounds.se.x) > 1 ||
             std::abs(size.bounds[3] - bounds.se.y) > 1) {
             ESP_LOGW(tag, "Invalid detail map or manifest extent: %s", path);
             return false;
         }
+        if (!StripMap::input_fits(size, heap)) continue;
         file.clear();
         file.seekg(0);
-        need_free = size.point_refs * 8 + size.places * 128 + 12 * 1024;
-        need_block = size.point_refs * 4 + 512;
-        if (heap_caps_get_free_size(internal) < need_free || heap_caps_get_largest_free_block(internal) < need_block) continue;
         MapData next;
         if (!next.load_window(file, candidate, size)) {
             ESP_LOGW(tag, "Detail map could not be read after validation: %s", path);
             return false;
         }
-        file.clear();
-        file.seekg(0);
+        file.close();
         StripMap next_strip;
-        size_t index_bytes = 0;
-        if (!next_strip.load(next, true, &index_bytes)) {
-            if (!index_bytes) {
+        heap = {};
+        if (!next_strip.load(next, true, &heap)) {
+            if (!heap.block) {
                 ESP_LOGW(tag, "Detail map exceeds index range: %s", path);
                 return false;
             }
-            // Measure while the temporary geometry still occupies heap.
-            need_free = index_bytes + 12 * 1024;
-            need_block = index_bytes;
             if (margin == 2) {
-                ESP_LOGW(tag, "Insufficient heap for detail index: %s free=%zu/%zu largest=%zu/%zu", path,
-                         heap_caps_get_free_size(internal), need_free, heap_caps_get_largest_free_block(internal), need_block);
+                ESP_LOGW(tag, "Insufficient heap for detail index: %s free=%zu/%zu largest=%zu/%zu",
+                         path, heap.free, heap.required, heap.largest, heap.block);
                 return false;
             }
             continue;
@@ -141,7 +142,7 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
         window_ = candidate;
         extent_ = bounds;
         active_scale_ = view.scale();
-        if (active_path_ != path) ESP_LOGI(tag, "Detail map: %s", path);
+        if (active_path_ != path) ESP_LOGI(tag, "Detail map: %s (%s)", path, size.urban_offset ? "URB1" : "LPM2 without URB1");
         active_path_ = path;
         active_ = true;
         DIAG_LOG("Detail window %s: %zu refs, %zu places", path, size.point_refs, size.places);
@@ -149,8 +150,7 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
         return true;
     }
     ESP_LOGW(tag, "Insufficient heap for detail window: %s (%zu refs, %zu places) free=%zu/%zu largest=%zu/%zu",
-             path, size.point_refs, size.places, heap_caps_get_free_size(internal), need_free,
-             heap_caps_get_largest_free_block(internal), need_block);
+             path, size.point_refs, size.places, heap.free, heap.required, heap.largest, heap.block);
     return false;
 } catch (const std::bad_alloc&) {
     ESP_LOGW(tag, "Detail map allocation failed: %s", path);
@@ -158,7 +158,7 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
     return false;
 }
 
-void DetailMaps::select(const Viewport& view) {
+void DetailMaps::select(const Viewport& view, MapData& region, UrbanMap& urban) {
     const auto scale = view.scale();
     const auto nw = view.world({0, 0}), se = view.world({Viewport::width, Viewport::height});
     const auto covers = [&](const MapWindow& bounds) {
@@ -182,7 +182,7 @@ void DetailMaps::select(const Viewport& view) {
             const MapWindow bounds{{double(sheet.west), double(sheet.north)}, {double(sheet.east), double(sheet.south)}};
             if (!covers(bounds)) continue;
             std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, sheet.name);
-            if (load_sheet(path, bounds, view)) return;
+            if (load_sheet(path, bounds, view, region, urban)) return;
         }
         if (!library.complete()) ESP_LOGW(tag, "Invalid map library in slot %c", slot_);
     }
@@ -190,7 +190,7 @@ void DetailMaps::select(const Viewport& view) {
         const MapWindow bounds{{entry.west, entry.north}, {entry.east, entry.south}};
         if (scale < entry.min_scale || scale > entry.max_scale || !covers(bounds)) continue;
         const auto path = "/sdcard/maps/" + entry.file;
-        if (load_sheet(path.c_str(), bounds, view)) return;
+        if (load_sheet(path.c_str(), bounds, view, region, urban)) return;
     }
     if (was_active) ESP_LOGI(tag, "Regional map");
     release();

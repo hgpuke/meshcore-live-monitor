@@ -36,6 +36,8 @@ struct MapData {
     std::array<std::vector<std::array<MapPoint, 3>>, 3> fill;
     std::array<std::vector<std::array<MapPoint, 2>>, 2> roads;
     std::vector<Place> places;
+    std::streamoff places_offset = 0;
+    uint16_t place_count = 0;
     std::streamoff urban_offset = 0;
     struct Size {
         size_t point_refs = 0, places = 0;
@@ -49,6 +51,7 @@ struct MapData {
                          Invalid* failure = nullptr);
     bool load(std::istream& stream);
     bool load_window(std::istream& stream, const MapWindow& window, const Size& size);
+    bool load_places(std::istream& stream);
 };
 
 Point web_mercator(Position position);
@@ -96,25 +99,30 @@ public:
         uint32_t packed_;
     };
 
-    bool project(const char* path, const MapData& map, const Viewport& view, size_t max_runs);
+    bool project(const char* path, const MapData& map, const Viewport& view, size_t max_runs,
+                 const char** failure = nullptr);
     bool covers(const Viewport& view) const;
     void release();
     Offset offset() const { return offset_; }
     const std::vector<Run>& runs() const { return runs_; }
+    size_t source_count() const { return source_count_; }
+    size_t polygon_count() const { return polygon_count_; }
+    size_t polygon_end(size_t i) const { return polygon_ends_[i]; }
     const Pixel* dots() const { return dots_.data(); }
     size_t dot_count() const { return dot_count_; }
     bool reduced() const { return reduced_; }
 
 private:
-    bool add_run(size_t first, size_t max_runs, int y, int left, int right);
+    bool add_run(size_t first, size_t& max_runs, int y, int left, int right);
     MapWindow window_{};
     Point center_{};
     double scale_ = 0;
     std::string path_;
     Offset offset_{};
     std::vector<Run> runs_;
+    std::array<uint16_t, max_areas> polygon_ends_{};
     std::array<Pixel, max_areas> dots_{};
-    size_t dot_count_ = 0;
+    size_t source_count_ = 0, polygon_count_ = 0, dot_count_ = 0;
     bool reduced_ = false;
 };
 

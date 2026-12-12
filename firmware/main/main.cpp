@@ -65,6 +65,8 @@ meshmon::MapData map;
 StripMap strip_map;
 DetailMaps details;
 meshmon::UrbanMap urban_map;
+StripMap::SettlementDraw settlements_drawn;
+bool report_settlements = false, settlements_painted = false;
 char regional_map_path[64]{};
 struct PlaceLabel {
     const std::string* name;
@@ -352,7 +354,8 @@ bool load_map() {
             strip_map = std::move(next_strip);
             urban_map.release();
             std::snprintf(regional_map_path, sizeof regional_map_path, "%s", path);
-            ESP_LOGI(tag, "Loaded %s: %zu places", path, map.places.size());
+            ESP_LOGI(tag, "Loaded %s: %zu places (%s)", path, map.places.size(),
+                     map.urban_offset ? "URB1" : "LPM2 without URB1");
             return true;
         } catch (const std::bad_alloc&) {
             ESP_LOGW(tag, "Regional map allocation failed: %s", path);
@@ -547,6 +550,12 @@ void render_traffic(int64_t now, live::Status status) {
             max_us = std::max(max_us, elapsed);
         }
     }
+    if (report_settlements && settlements_painted && active_view == View::Map && !traffic_view.navigating()) {
+        DIAG_LOG("Settlements rendered: polygons=%zu/%zu dots=%zu/%zu",
+                 settlements_drawn.polygons.count(), urban_map.polygon_count(),
+                 settlements_drawn.dots.count(), urban_map.dot_count());
+        report_settlements = false;
+    }
     if (now - last_log >= (detailed ? 10'000 : 300'000)) {
         if (detailed && partial.batches) log_render_timing("Timing partial", partial, now - last_log);
         partial = {};
@@ -575,7 +584,8 @@ void render_traffic(int64_t now, live::Status status) {
 
 const char* map_credit() {
     if (const auto* detail = details.data()) {
-        return detail->urban_offset ? "© OpenStreetMap contributors · SCB" : "© OpenStreetMap contributors";
+        return detail->urban_offset || map.urban_offset ?
+            "© OpenStreetMap contributors · SCB" : "© OpenStreetMap contributors";
     }
     return map.urban_offset ? "Made with Natural Earth · SCB" : "Made with Natural Earth";
 }
@@ -586,11 +596,24 @@ bool label_overlaps(const lv_area_t& a, const lv_area_t& b, int pad = 0) {
 }
 
 void project_map() {
-    // Give tile selection the first opportunity to use the available heap.
+    place_label_count = 0;
+    settlements_drawn = {};
+    settlements_painted = false;
+    report_settlements = diagnostics::enabled();
     if (!urban_map.covers(view)) urban_map.release();
-    if (!detail_restore_at) details.select(view);
+    if (!detail_restore_at) details.select(view, map, urban_map);
     const auto* detail = details.data();
-    if (!detail) strip_map.project(view);
+    if (!detail) {
+        if (map.places.empty() && map.place_count) {
+            try {
+                std::ifstream file(regional_map_path, std::ios::binary);
+                if (!map.load_places(file)) ESP_LOGW(tag, "Regional labels could not be read: %s", regional_map_path);
+            } catch (const std::bad_alloc&) {
+                ESP_LOGW(tag, "Regional labels allocation failed: %s", regional_map_path);
+            }
+        }
+        strip_map.project(view);
+    }
     const auto& current = detail ? *detail : map;
     const size_t existing = urban_map.runs().capacity() * sizeof(meshmon::UrbanMap::Run);
     const size_t free = heap_caps_get_free_size(internal) + existing;
@@ -599,21 +622,31 @@ void project_map() {
     const auto available = std::min({budget, free > reserve ? free - reserve : 0,
                                      std::max(existing, largest > 512 ? largest - 512 : 0)});
     const bool formerly_reduced = urban_map.reduced();
+    const char* urban_path = detail && detail->urban_offset ? details.path() : regional_map_path;
+    const auto project_settlements = [&](const char* path, const meshmon::MapData& source) {
+        const char* failure = nullptr;
+        if (urban_map.project(path, source, view, available / sizeof(meshmon::UrbanMap::Run), &failure)) return true;
+        ESP_LOGW(tag, "Settlement layer failed: %s offset=%ld stage=%s", path, long(source.urban_offset), failure);
+        return false;
+    };
     try {
-        if (!urban_map.project(detail ? details.path() : regional_map_path, current, view,
-                               available / sizeof(meshmon::UrbanMap::Run))) {
-            urban_map.release();
-            ESP_LOGW(tag, "Settlement layer could not be read");
+        if (detail && detail->urban_offset) {
+            if (!project_settlements(urban_path, *detail)) {
+                urban_path = regional_map_path;
+                project_settlements(urban_path, map);
+            }
+        } else {
+            project_settlements(urban_path, map);
         }
     } catch (const std::bad_alloc&) {
         urban_map.release();
-        ESP_LOGW(tag, "Settlement layer allocation failed");
+        ESP_LOGW(tag, "Settlement layer allocation failed: %s free=%zu largest=%zu", urban_path,
+                 heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
     }
     if (urban_map.reduced() && !formerly_reduced) ESP_LOGW(tag, "Settlement layer limited by heap or run budget");
-    if (current.urban_offset) DIAG_LOG("Settlement layer: %zu runs, %zu dots, cache=%zu B",
-                                     urban_map.runs().size(), urban_map.dot_count(),
-                                     urban_map.runs().capacity() * sizeof(meshmon::UrbanMap::Run));
-    place_label_count = 0;
+    DIAG_LOG("Settlements loaded: %s areas=%zu polygons=%zu dots=%zu runs=%zu cache=%zu B",
+             urban_path, urban_map.source_count(), urban_map.polygon_count(), urban_map.dot_count(),
+             urban_map.runs().size(), urban_map.runs().capacity() * sizeof(meshmon::UrbanMap::Run));
     constexpr lv_area_t buttons{435, 41, 474, 149};
     constexpr lv_area_t menu_button{403, 2, 478, 38};
     lv_point_t credit_size{};
@@ -732,7 +765,8 @@ void show(const char* map_status, bool first = true) {
         const auto geometry_start = esp_timer_get_time();
         const bool dark = view_settings::dark();
         (details.data() ? details.raster() : strip_map).draw(layer, dark ? meshmon::dark_base_map : meshmon::light_base_map,
-                                                            urban_map);
+                                                            urban_map, report_settlements ? &settlements_drawn : nullptr);
+        settlements_painted = true;
         measured.geometry_us += esp_timer_get_time() - geometry_start;
         traffic_view.draw_links(layer, dark);
         for (size_t i = 0; i < markers_used; ++i) {

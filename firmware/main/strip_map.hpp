@@ -1,13 +1,20 @@
 #pragma once
 
 #include "presentation/base_map.hpp"
+#include <bitset>
 
 class StripMap {
 public:
-    bool load(meshmon::MapData& map, bool detail = false, size_t* heap_needed = nullptr);
+    struct HeapCheck { size_t free, required, largest, block; };
+    struct SettlementDraw {
+        std::bitset<meshmon::UrbanMap::max_areas> polygons, dots;
+    };
+    static bool input_fits(const meshmon::MapData::Size& size, HeapCheck& heap);
+    bool load(meshmon::MapData& map, bool detail = false, HeapCheck* heap = nullptr);
     bool load_region(std::istream& file, const char* path, const meshmon::MapData::Size& size, meshmon::MapData& map);
     void project(const meshmon::Viewport& view);
-    void draw(lv_layer_t* layer, const meshmon::BaseMapPalette& palette, const meshmon::UrbanMap& urban) const;
+    void draw(lv_layer_t* layer, const meshmon::BaseMapPalette& palette, const meshmon::UrbanMap& urban,
+              SettlementDraw* drawn = nullptr) const;
 
 private:
     struct Pixel { int16_t x, y; };
@@ -16,7 +23,7 @@ private:
         Pixel screen;
     };
     void fill_strip(lv_layer_t* layer, const lv_area_t& clip, const meshmon::BaseMapPalette& palette,
-                    const meshmon::UrbanMap& urban) const;
+                    const meshmon::UrbanMap& urban, SettlementDraw* drawn) const;
 
     uint32_t west_ = 0, north_ = 0;
     uint16_t width_ = 0, height_ = 0;
