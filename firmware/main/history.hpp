@@ -33,8 +33,8 @@ bool packet_log_rotated();
 uint32_t chat_begin();
 uint32_t chat_end();
 bool packet(uint32_t seq, PacketRow& row);
-using ChatVisitor = void (*)(size_t index, const ChatRow& row);
-void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit);
+using ChatVisitor = void (*)(size_t index, const ChatRow& row, void* context);
+void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit, void* context);
 // Time-sliced scan. cursor is the next sequence to check.
 void scan_packets(uint32_t& cursor, bool older, int type, bool events_only,
                   uint32_t* matches, size_t capacity, size_t& found);

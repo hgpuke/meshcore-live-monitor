@@ -1,5 +1,6 @@
 #include "core/traffic.hpp"
 #include "core/map.hpp"
+#include "core/public_chat.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -187,6 +188,41 @@ void traffic_tests() {
     CHECK(count("cc", "ee", Change::Removed, Evidence::Inferred) == 1);
     CHECK(traffic.stats().ambiguous_events == 1);
 }
+
+void chat_and_route_budget_tests() {
+    // Reference decoder's Public packet, with the same payload on two paths.
+    const std::string raw = "150011C3C1354D619BAE9590E4D177DB7EEAF982F5BDCF78005D75157D9535FA90178F785D";
+    const auto long_path = "1511" + std::string(34, 'a') + raw.substr(4);
+    CHECK(wire_fingerprint(raw) && wire_fingerprint(raw) == wire_fingerprint(long_path));
+    std::array<uint8_t, 255> bytes;
+    auto length = packet_bytes(long_path, bytes.data(), bytes.size());
+    PublicChat message;
+    CHECK(decode_public_chat(bytes.data(), length, message) == ChatDecode::Ok);
+    CHECK(message.sent_at == 1758484279);
+    bytes[length - 1] ^= 1;
+    CHECK(decode_public_chat(bytes.data(), length, message) == ChatDecode::Mac);
+    // An authentic Public frame with a UTF-8 character cut at the byte limit.
+    length = packet_bytes("1500111481cc026f8c633c2e6211ec9bb1c592b1ba26f6894e3dad61ccb8d54652c348d7f4",
+                          bytes.data(), bytes.size());
+    CHECK(decode_public_chat(bytes.data(), length, message) == ChatDecode::Ok);
+    CHECK(std::string_view(message.text.data()) == "Åsa: Grön?");
+
+    struct Seen { uint64_t event; bool first; size_t hops; };
+    static std::vector<Seen> reports;
+    Registry registry;
+    Traffic traffic(registry, [](const Link&) {}, {6, 4, 12, 16}, nullptr,
+                    [](const Observation& observation, uint64_t event, bool first, int64_t) {
+        reports.push_back({event, first, observation.packet.hops.size()});
+    });
+    const auto topic = "meshcore/LPI/" + key("aa") + "/packets";
+    CHECK(traffic.ingest(topic, "{\"raw\":\"" + long_path + "\"}", 1));
+    CHECK(traffic.ingest("meshcore/LPI/bridge/packets", "{\"raw\":\"" + raw
+                         + "\",\"origin_id\":\"" + key("bb") + "\"}", 2));
+    CHECK(traffic.stats().reports == 2 && traffic.stats().events == 1 && traffic.stats().rejected == 0);
+    CHECK(traffic.stats().hop_capacity_drops == 1);
+    CHECK(reports.size() == 2 && reports[0].first && !reports[1].first);
+    CHECK(reports[0].event == reports[1].event && reports[0].hops == 17);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -196,5 +232,6 @@ int main(int argc, char** argv) {
     viewport_tests();
     registry_tests(argv[1]);
     traffic_tests();
+    chat_and_route_budget_tests();
     std::cout << "core tests passed\n";
 }

@@ -32,17 +32,17 @@ void Traffic::expire(int64_t time_ms) {
     }
 }
 
-void Traffic::ingest(std::string_view topic, std::string_view payload, int64_t time_ms) {
+bool Traffic::ingest(std::string_view topic, std::string_view payload, int64_t time_ms) {
     const auto kind = topic_type(topic);
     if (kind == Topic::Packets) ++stats_.reports;
     expire(time_ms);
-    if (payload.size() > 32768 || topic.size() > 256) return;
+    if (payload.size() > 32768 || topic.size() > 256) return false;
     if (kind == Topic::Packets) {
         bool mismatch = false;
         auto observation = packet_report(topic, payload, mismatch, report_ != nullptr);
-        if (!observation || observation->packet.hops.size() > limits_.hops) {
+        if (!observation) {
             ++stats_.rejected;
-            return;
+            return false;
         }
         if (mismatch) ++stats_.hash_mismatches;
         observe(std::move(*observation), time_ms);
@@ -50,6 +50,7 @@ void Traffic::ingest(std::string_view topic, std::string_view payload, int64_t t
         registry_report(registry_, topic, payload);
         refresh_on_registry_change();
     }
+    return true;
 }
 
 void Traffic::observe(Observation report, int64_t time_ms) {
@@ -70,15 +71,23 @@ void Traffic::observe(Observation report, int64_t time_ms) {
     });
     const bool first = it == events_.rend();
     if (report_) report_(report, first ? stats_.events + 1 : it->id, first, time_ms);
+    // An observation remains usable for history and grouping when its route
+    // is too long to retain. A later shorter observation can supply its route.
+    const bool routable = report.packet.hops.size() <= limits_.hops;
+    if (!routable) {
+        ++stats_.hop_capacity_drops;
+        std::vector<std::string>{}.swap(report.packet.hops);
+    }
     Frame frame{std::move(report.packet.hops), report.packet.hop_width, report.direction, observer};
     if (first) {
         if (events_.size() == limits_.events) {
             ++stats_.event_evictions;
             events_.pop_front();
         }
-        events_.push_back({++stats_.events, time_ms_, std::move(report.packet), {std::move(frame)}, {}, {}});
+        events_.push_back({++stats_.events, time_ms_, std::move(report.packet), {}, {}, {}});
         it = events_.rbegin();
-    } else {
+        if (routable) it->frames.push_back(std::move(frame));
+    } else if (routable) {
         const auto same_frame = [&](const Frame& old) {
             return old.observer == observer && old.direction == frame.direction &&
                    old.width == frame.width && old.hops == frame.hops;
@@ -109,7 +118,9 @@ void Traffic::refresh(Event& event) {
         return result.node;
     };
     const auto add = [&](const Node* from, const Node* to, Evidence evidence, size_t order) {
-        if (!from || !to || from == to || !from->location || !to->location) return;
+        if (!from || !to) { ++stats_.route_unknown_endpoint; return; }
+        if (from == to) return;
+        if (!from->location || !to->location) { ++stats_.route_missing_position; return; }
         const Pair pair{from, to};
         const auto it = claims.find(pair);
         if (it == claims.end()) {

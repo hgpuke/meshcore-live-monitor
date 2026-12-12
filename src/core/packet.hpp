@@ -42,6 +42,8 @@ struct WirePath {
 };
 size_t packet_bytes(std::string_view hex, uint8_t* bytes, size_t capacity);
 std::optional<WirePath> wire_path(const uint8_t* bytes, size_t count);
+// The radio identity excludes routing metadata, except for the TRACE length.
+std::optional<PacketHash> wire_fingerprint(std::string_view raw);
 std::optional<Packet> decode(std::string_view raw);
 std::optional<Observation> packet_report(std::string_view topic, std::string_view payload,
                                          bool& hash_mismatch, bool keep_wire = false);

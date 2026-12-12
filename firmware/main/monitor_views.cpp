@@ -34,7 +34,9 @@ struct PacketLine {
 struct List {
     std::array<uint32_t, page_rows> rows{}, matches{};
     std::array<lv_obj_t*, chat_rows> authors{}, messages{};
-    meshmon::PacketHash latest_hash{};
+    std::array<meshmon::PacketHash, chat_rows> displayed{};
+    uint8_t logged = 0;
+    bool follow_chat = true, positioning = false;
     lv_obj_t* area = nullptr;
 };
 std::unique_ptr<List> list;
@@ -201,7 +203,10 @@ void make_list(bool resume = false) {
     lv_obj_set_style_bg_color(rail, lv_color_hex(ui_palette().border), 0);
     older_button = control(content, "Äldre", rail_x + 5, 47, 65, older_click);
     newer_button = control(content, "Nyare", rail_x + 5, 94, 65, newer_click);
-    control(content, "Senaste", rail_x + 5, 141, 65, [](lv_event_t*) { newest(); });
+    control(content, "Senaste", rail_x + 5, 141, 65, [](lv_event_t*) {
+        list->follow_chat = true;
+        newest();
+    });
     body = label_at(content, "", 8, 41, rail_x - 17);
     list->area = lv_obj_create(content);
     lv_obj_remove_style_all(list->area);
@@ -211,6 +216,13 @@ void make_list(bool resume = false) {
         lv_obj_set_scroll_dir(list->area, LV_DIR_VER);
         lv_obj_set_flex_flow(list->area, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(list->area, 0, 0);
+        const auto scroll_event = [](lv_event_t* ev) {
+            if (!live_page || list->positioning) return;
+            list->follow_chat = lv_event_get_code(ev) == LV_EVENT_SCROLL_END &&
+                                lv_obj_get_scroll_bottom(list->area) <= 3;
+        };
+        lv_obj_add_event_cb(list->area, scroll_event, LV_EVENT_SCROLL_BEGIN, nullptr);
+        lv_obj_add_event_cb(list->area, scroll_event, LV_EVENT_SCROLL_END, nullptr);
         const auto accent = view_settings::dark() ? 0x93d0ff : 0x205683;
         for (size_t i = 0; i < chat_rows; ++i) {
             auto* sender = list->authors[i] = label_at(list->area, "", 0, 0, rail_x - 17);
@@ -286,16 +298,15 @@ void make_list(bool resume = false) {
 }
 
 void draw_chat() {
-    list->latest_hash = {};
-    for (size_t i = 0; i < chat_rows; ++i) {
-        lv_obj_add_flag(list->authors[i], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(list->messages[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    if (!shown) return;
-    history::read_chat_page(list->rows[0], shown, [](size_t i, const history::ChatRow& row) {
+    uint8_t readable = 0;
+    if (shown) history::read_chat_page(list->rows[0], shown, [](size_t index, const history::ChatRow& row, void* context) {
+        const auto i = shown - 1 - index;
+        const auto bit = uint8_t(1u << i);
+        *static_cast<uint8_t*>(context) |= bit;
+        if (list->displayed[i] != row.hash) list->logged &= ~bit;
+        list->displayed[i] = row.hash;
         auto* sender = list->authors[i];
         auto* message = list->messages[i];
-        if (i == 0) list->latest_hash = row.hash;
         auto text = row.message.text;
         text.back() = 0;
         const std::string_view full(text.data());
@@ -307,8 +318,33 @@ void draw_chat() {
         if (std::strcmp(lv_label_get_text(message), payload) != 0) lv_label_set_text(message, payload);
         lv_obj_remove_flag(sender, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(message, LV_OBJ_FLAG_HIDDEN);
-    });
-    lv_obj_scroll_to_y(list->area, 0, LV_ANIM_OFF);
+    }, &readable);
+    for (size_t i = 0; i < chat_rows; ++i) {
+        if (readable & (1u << i)) continue;
+        lv_obj_add_flag(list->authors[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(list->messages[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    list->positioning = true;
+    lv_obj_update_layout(list->area);
+    const int32_t y = older ? lv_obj_get_scroll_y(list->area) + lv_obj_get_scroll_bottom(list->area) : 0;
+    lv_obj_scroll_to_y(list->area, std::max<int32_t>(0, y), LV_ANIM_OFF);
+    list->positioning = false;
+}
+
+void log_visible_chat() {
+    if (!diagnostics::enabled() || !shown) return;
+    lv_area_t viewport;
+    lv_obj_get_coords(list->area, &viewport);
+    for (size_t i = 0; i < shown; ++i) {
+        const auto bit = uint8_t(1u << i);
+        if ((list->logged & bit) || lv_obj_has_flag(list->messages[i], LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_area_t row;
+        lv_obj_get_coords(list->messages[i], &row);
+        if (row.y1 > viewport.y2 || row.y2 < viewport.y1) continue;
+        list->logged |= bit;
+        DIAG_LOG("Chat visible hash=%s t_ms=%" PRId64, meshmon::hash_text(list->displayed[i]).c_str(),
+                 esp_timer_get_time() / 1000);
+    }
 }
 
 void draw_packets(const meshmon::Registry& registry) {
@@ -348,7 +384,7 @@ void advance_list(const meshmon::Registry* registry) {
     const bool chat = current == View::Chat;
     const auto begin = chat ? history::chat_begin() : history::packet_begin();
     const auto end = chat ? history::chat_end() : history::packet_end();
-    if (live_page && end != seen_end && !scanning) newest();
+    if (live_page && (!chat || list->follow_chat) && end != seen_end && !scanning) newest();
     if (!scanning) return;
     if (cursor >= begin && cursor < end) {
         if (chat) {
@@ -399,7 +435,7 @@ void fill_packet_detail(const meshmon::Registry& registry, bool raw) {
         return;
     }
     const auto wire = meshmon::wire_path(row.raw.data(), row.bytes);
-    char path[232] = "–";
+    char path[316] = "–";
     size_t used = 0;
     if (wire && wire->hops && row.type != 9) {
         for (size_t i = 0; i < wire->hops; ++i) {
@@ -416,7 +452,7 @@ void fill_packet_detail(const meshmon::Registry& registry, bool raw) {
     hex(hash, row.hash.data(), row.hash.size());
     if (row.signal.rssi != meshmon::Signal::unknown) std::snprintf(rssi, sizeof rssi, "%.1f dBm", row.signal.rssi / 10.0);
     if (row.signal.snr != meshmon::Signal::unknown) std::snprintf(snr, sizeof snr, "%.1f dB", row.signal.snr / 10.0);
-    char text[624];
+    char text[708];
     std::snprintf(text, sizeof text,
         "%s\n%s · %u byte · %s\nHändelse %08" PRIx32 "/%" PRIu32 " · %s\nHash %s\nAvsändare: %s\nObservatör: %s (%s)\nRSSI %s    SNR %s\n%s: %s",
         time, types[row.type], row.bytes, routes[row.route & 3], row.boot, row.event,
@@ -723,13 +759,12 @@ void close() {
 }
 
 void refresh_latest_chat() {
-    if (!root || current != View::Chat || !list || !live_page ||
+    if (!root || current != View::Chat || !list || !live_page || !list->follow_chat ||
         (!scanning && history::chat_end() == seen_end)) return;
     newest();
     advance_list(nullptr);
     lv_refr_now(nullptr);
-    if (shown) DIAG_LOG("Chat visible hash=%s t_ms=%" PRId64,
-                        meshmon::hash_text(list->latest_hash).c_str(), esp_timer_get_time() / 1000);
+    log_visible_chat();
 }
 
 void update(int64_t now_ms, const meshmon::Registry& registry, meshmon::MonitorStats& summary,
@@ -753,6 +788,7 @@ void update(int64_t now_ms, const meshmon::Registry& registry, meshmon::MonitorS
             last_update = now_ms;
         }
     } else if (scanning || !last_update || now_ms - last_update >= 600) {
+        if (current == View::Chat) log_visible_chat();
         advance_list(&registry);
         last_update = now_ms;
     }

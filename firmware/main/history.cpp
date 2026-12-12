@@ -48,7 +48,7 @@ public:
         queued.crc = checksum(queued);
         return true;
     }
-    void flush() {
+    void flush(void (*on_saved)(const Row&) = nullptr) {
         while (queued_) {
             if (active_count_ == Limit && !rotate()) { storage_error(); return; }
             const auto count = std::min<size_t>(queued_, Limit - active_count_);
@@ -59,6 +59,9 @@ public:
                              ? std::fwrite(queue_.data(), sizeof(Row), count, file) : 0;
             const bool synced = std::fclose(file) == 0;
             if (!synced || wrote != count) { storage_error(); return; }
+            if (on_saved) {
+                for (size_t i = 0; i < count; ++i) on_saved(queue_[i]);
+            }
             active_count_ += count;
             queued_ -= count;
             std::move(queue_.begin() + count, queue_.begin() + count + queued_, queue_.begin());
@@ -157,16 +160,26 @@ void flush_due(int64_t now_ms, bool force) {
     if (!mounted || (!force && now_ms - last_flush < flush_interval)) return;
     const auto start = esp_timer_get_time();
     const bool log_chat = diagnostics::enabled() && chats.pending();
-    chats.flush();
+    chats.flush(log_chat ? +[](const ChatRow& row) {
+        DIAG_LOG("Chat stored hash=%s t_ms=%" PRId64, meshmon::hash_text(row.hash).c_str(), esp_timer_get_time() / 1000);
+    } : nullptr);
     if (log_chat) DIAG_LOG("Chat SD batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
                            esp_timer_get_time() - start, esp_timer_get_time() / 1000);
+    const auto packet_start = esp_timer_get_time();
     packets.flush();
+    if (esp_timer_get_time() - packet_start >= 20'000)
+        DIAG_LOG("Packet SD batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
+                 esp_timer_get_time() - packet_start, esp_timer_get_time() / 1000);
     last_flush = now_ms;
 }
 
 void record(const meshmon::Observation& report, const meshmon::Registry& registry,
             uint32_t event, bool first, int64_t received_ms) {
-    if (!mounted) return;
+    DIAG_LOG("MQTT received hash=%s rx_ms=%" PRId64 " process_ms=%" PRId64
+             " observer=%.12s event=%" PRIu32 " type=%u hops=%zu",
+             meshmon::hash_text(report.packet.hash).c_str(), received_ms, esp_timer_get_time() / 1000,
+             report.observer.c_str(), event, unsigned(report.packet.type), report.packet.hops.size());
+    if (!mounted && report.packet.type != 5) return;
     PacketRow row{};
     row.bytes = meshmon::packet_bytes(report.wire_hex, row.raw.data(), row.raw.size());
     if (!row.bytes) return;
@@ -197,21 +210,28 @@ void record(const meshmon::Observation& report, const meshmon::Registry& registr
     if (row.type == 5) {
         const auto end = seen_chat.begin() + seen_count;
         if (std::find(seen_chat.begin(), end, row.hash) != end) {
-            DIAG_LOG("Chat duplicate hash=%s mqtt_ms=%" PRId64, meshmon::hash_text(row.hash).c_str(), received_ms);
+            DIAG_LOG("Chat duplicate hash=%s rx_ms=%" PRId64, meshmon::hash_text(row.hash).c_str(), received_ms);
         } else {
             ChatRow chat{};
             chat.hash = row.hash;
             const auto started = esp_timer_get_time();
-            if (meshmon::decode_public_chat(row.raw.data(), row.bytes, chat.message) && chats.push(chat)) {
-                remember(chat.hash);
-                DIAG_LOG("Chat decoded hash=%s mqtt_ms=%" PRId64 " ready_ms=%" PRId64
+            const auto code = meshmon::decode_public_chat(row.raw.data(), row.bytes, chat.message);
+            if (code == meshmon::ChatDecode::Ok) {
+                DIAG_LOG("Chat decoded hash=%s rx_ms=%" PRId64 " ready_ms=%" PRId64
                          " decrypt_us=%" PRId64 " sent_utc=%" PRIu32 " received_utc=%" PRIu32,
                          meshmon::hash_text(row.hash).c_str(), received_ms,
                          esp_timer_get_time() / 1000, esp_timer_get_time() - started, chat.message.sent_at, row.utc);
+                if (chats.push(chat)) remember(chat.hash);
+                else DIAG_LOG("Chat rejected hash=%s reason=%s", meshmon::hash_text(row.hash).c_str(),
+                              mounted ? "history-queue-full" : "sd-unavailable");
+            } else {
+                DIAG_LOG("Chat rejected hash=%s reason=%s", meshmon::hash_text(row.hash).c_str(),
+                         meshmon::chat_decode_reason(code));
             }
         }
     }
-    packets.push(row);
+    if (mounted && !packets.push(row))
+        DIAG_LOG("Packet history rejected hash=%s reason=history-queue-full", meshmon::hash_text(row.hash).c_str());
 }
 
 uint32_t packet_begin() { return packets.begin(); }
@@ -220,12 +240,13 @@ bool packet_log_rotated() { return packets.rotated(); }
 uint32_t chat_begin() { return chats.begin(); }
 uint32_t chat_end() { return chats.end(); }
 bool packet(uint32_t seq, PacketRow& row) { return packets.get(seq, row) && row.bytes && row.type < 16; }
-void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit) {
+void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit, void* context) {
     auto cursor = newest;
-    chats.scan(cursor, true, count, [&](uint32_t position, const ChatRow& row) {
-        visit(newest - position, row);
+    const bool ok = chats.scan(cursor, true, count, [&](uint32_t position, const ChatRow& row) {
+        visit(newest - position, row, context);
         return true;
     });
+    if (!ok) DIAG_LOG("Chat history read failed at page end=%" PRIu32 " count=%zu", newest, count);
 }
 
 void scan_packets(uint32_t& cursor, bool older, int type, bool events_only, uint32_t* matches, size_t capacity, size_t& found) {

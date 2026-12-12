@@ -32,6 +32,8 @@ struct TrafficStats {
     uint64_t route_delivered_drops = 0;
     uint64_t frame_capacity_drops = 0;
     uint64_t event_evictions = 0;
+    uint64_t hop_capacity_drops = 0;
+    uint64_t route_unknown_endpoint = 0, route_missing_position = 0;
 };
 
 class Traffic {
@@ -51,7 +53,8 @@ public:
     Traffic(Registry& registry, Listener listener,
             Limits limits = {event_limit, observation_limit, link_limit, 255}, ActivityListener activity = nullptr,
             ReportListener report = nullptr);
-    void ingest(std::string_view topic, std::string_view payload, int64_t time_ms);
+    // A valid decoded report may still exceed the route reconstruction budget.
+    bool ingest(std::string_view topic, std::string_view payload, int64_t time_ms);
     void observe(Observation report, int64_t time_ms);
     void expire(int64_t time_ms);
     void reset();

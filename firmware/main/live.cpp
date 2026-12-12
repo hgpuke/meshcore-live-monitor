@@ -120,8 +120,37 @@ bool current_link() {
     return wifi == Link::Ready && mqtt_generation == link_generation.load();
 }
 
+void log_packet_discard(std::string_view topic, std::string_view payload, const char* reason, int64_t rx_ms) {
+    if (!diagnostics::enabled() || meshmon::topic_type(topic) != meshmon::Topic::Packets) return;
+    // Diagnostic only. The accepted path still uses the JSON parser. This
+    // extracts the usual raw field without allocating on the MQTT task.
+    std::string_view raw;
+    const auto key = payload.find("\"raw\"");
+    if (key != payload.npos) {
+        const auto colon = payload.find_first_not_of(" \t\r\n", key + 5);
+        const auto quote = colon != payload.npos && payload[colon] == ':'
+            ? payload.find_first_not_of(" \t\r\n", colon + 1) : payload.npos;
+        if (quote != payload.npos && payload[quote] == '"') {
+            const auto end = payload.find('"', quote + 1);
+            if (end != payload.npos) raw = payload.substr(quote + 1, end - quote - 1);
+        }
+    }
+    const auto hash = meshmon::wire_fingerprint(raw);
+    const auto id = hash ? meshmon::hash_text(*hash) : "?";
+    DIAG_LOG("MQTT received hash=%s rx_ms=%" PRId64 " topic=%.*s bytes=%zu outcome=%s",
+             id.c_str(), rx_ms, int(topic.size()), topic.data(), payload.size(), reason);
+    uint8_t header = 0;
+    if (meshmon::packet_bytes(raw.substr(0, 2), &header, 1) && ((header >> 2) & 15) == 5)
+        DIAG_LOG("Chat rejected hash=%s rx_ms=%" PRId64 " reason=%s", id.c_str(), rx_ms, reason);
+}
+
 void abandon_message() {
-    if (message_pending) ++interrupted;
+    if (message_pending) {
+        ++interrupted;
+        const auto& partial = messages[written.load(std::memory_order_relaxed) % queue_size];
+        log_packet_discard({partial.topic.data(), partial.topic_size}, {partial.payload.data(), size_t(next_offset)},
+                           "mqtt-interrupted", partial.time_ms);
+    }
     packet_pending = message_pending = false;
 }
 
@@ -130,17 +159,26 @@ void receive(const esp_mqtt_event_t& event) {
     auto& message = messages[index % queue_size];
     if (event.current_data_offset == 0 && event.topic && event.topic_len > 0) {
         abandon_message();
-        if (event.topic_len > int(message.topic.size())) { ++oversized; return; }
-        const auto topic = meshmon::topic_type({event.topic, static_cast<size_t>(event.topic_len)});
+        const auto ingress = esp_timer_get_time() / 1000;
+        const std::string_view topic_name{event.topic, static_cast<size_t>(event.topic_len)};
+        const auto discard = [&](const char* reason) {
+            const std::string_view payload = event.data && event.data_len > 0
+                ? std::string_view(event.data, event.data_len) : std::string_view{};
+            log_packet_discard(topic_name, payload, reason, ingress);
+        };
+        if (event.topic_len > int(message.topic.size())) { ++oversized; discard("mqtt-topic-size"); return; }
+        const auto topic = meshmon::topic_type(topic_name);
         packet_pending = topic == meshmon::Topic::Packets && !event.retain;
-        if (!packet_pending && topic != meshmon::Topic::Status) { ++filtered; return; }
+        if (!packet_pending && topic != meshmon::Topic::Status) { ++filtered; discard("mqtt-retained"); return; }
         if (event.total_data_len <= 0) {
             ++malformed;
+            discard("mqtt-empty");
             packet_pending = false;
             return;
         }
         if (event.total_data_len > int(message.payload.size())) {
             ++oversized;
+            discard("mqtt-payload-size");
         } else {
             if (topic == meshmon::Topic::Status && event.data && event.data_len == event.total_data_len) {
                 const auto oldest = read.load(std::memory_order_acquire);
@@ -160,13 +198,14 @@ void receive(const esp_mqtt_event_t& event) {
             const auto deadline = esp_timer_get_time() + 400'000;
             while (index - read.load(std::memory_order_acquire) >= queue_size && !stopping &&
                    esp_timer_get_time() < deadline) vTaskDelay(1);
-            if (stopping) ++interrupted;
-            else if (index - read.load(std::memory_order_acquire) >= queue_size) ++queue_full;
+            if (stopping) { ++interrupted; discard("mqtt-paused"); }
+            else if (index - read.load(std::memory_order_acquire) >= queue_size) { ++queue_full; discard("mqtt-queue-full"); }
             else {
                 message_pending = true;
                 next_offset = 0;
                 message.topic_size = event.topic_len;
                 message.payload_size = event.total_data_len;
+                message.time_ms = ingress;
                 std::memcpy(message.topic.data(), event.topic, message.topic_size);
             }
         }
@@ -177,6 +216,8 @@ void receive(const esp_mqtt_event_t& event) {
             event.data_len < 0 || event.data_len > int(message.payload_size) - next_offset ||
             (event.data_len && !event.data)) {
             ++malformed;
+            log_packet_discard({message.topic.data(), message.topic_size}, {message.payload.data(), size_t(next_offset)},
+                               "mqtt-fragment", message.time_ms);
             packet_pending = message_pending = false;
             return;
         }
@@ -186,7 +227,6 @@ void receive(const esp_mqtt_event_t& event) {
     if (int64_t(event.current_data_offset) + event.data_len != event.total_data_len) return;
     if (packet_pending) ++reports;
     if (message_pending) {
-        message.time_ms = esp_timer_get_time() / 1000;
         const auto depth = index + 1 - read.load(std::memory_order_acquire);
         if (depth > queue_peak) queue_peak = depth;
         written.store(index + 1, std::memory_order_release);
@@ -233,7 +273,16 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
         break;
     }
     case MQTT_EVENT_DATA:
-        if (current_link() && (broker == Broker::Online || broker == Broker::Subscribing)) receive(*event);
+        if (current_link() && (broker == Broker::Online || broker == Broker::Subscribing)) {
+            receive(*event);
+        } else if (event->current_data_offset == 0 && event->topic && event->topic_len > 0) {
+            const std::string_view topic{event->topic, static_cast<size_t>(event->topic_len)};
+            if (meshmon::topic_type(topic) != meshmon::Topic::Packets) break;
+            ++interrupted;
+            const std::string_view payload = event->data && event->data_len > 0
+                ? std::string_view(event->data, event->data_len) : std::string_view{};
+            log_packet_discard(topic, payload, "mqtt-link-state", esp_timer_get_time() / 1000);
+        }
         break;
     case MQTT_EVENT_DISCONNECTED:
         abandon_message();
@@ -412,8 +461,10 @@ bool drain_one(meshmon::Traffic& traffic) {
     if (index == written.load(std::memory_order_acquire)) return false;
     const auto message = messages[index % queue_size];
     read.store(index + 1, std::memory_order_release);
-    traffic.ingest({message.topic.data(), message.topic_size},
-                   {message.payload.data(), message.payload_size}, message.time_ms);
+    const std::string_view topic{message.topic.data(), message.topic_size};
+    const std::string_view payload{message.payload.data(), message.payload_size};
+    if (!traffic.ingest(topic, payload, message.time_ms))
+        log_packet_discard(topic, payload, "json-or-wire", message.time_ms);
     return true;
 }
 

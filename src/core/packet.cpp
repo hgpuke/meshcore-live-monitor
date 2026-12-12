@@ -96,6 +96,27 @@ std::optional<WirePath> wire_path(const uint8_t* data, size_t bytes) {
     return WirePath{route, uint8_t((data[0] >> 2) & 15), width, hops, path_index + 1, payload};
 }
 
+static PacketHash wire_hash(const uint8_t* data, size_t bytes, const WirePath& path) {
+    std::array<uint8_t, max_payload + 3> input;
+    size_t header = 1;
+    input[0] = path.type;
+    if (path.type == 9) {
+        input[header++] = data[path.path_offset - 1];
+        input[header++] = 0;
+    }
+    const auto count = bytes - path.payload_offset;
+    std::copy_n(data + path.payload_offset, count, input.data() + header);
+    return digest_packet(input.data(), header + count);
+}
+
+std::optional<PacketHash> wire_fingerprint(std::string_view raw) {
+    std::array<uint8_t, 255> data;
+    const auto bytes = packet_bytes(raw, data.data(), data.size());
+    const auto path = wire_path(data.data(), bytes);
+    if (!path) return {};
+    return wire_hash(data.data(), bytes, *path);
+}
+
 std::optional<Packet> decode(std::string_view raw) {
     std::array<uint8_t, 255> data{};
     const auto bytes = packet_bytes(raw, data.data(), data.size());
@@ -106,25 +127,18 @@ std::optional<Packet> decode(std::string_view raw) {
     result.route = wire->route;
     result.hop_width = wire->hop_width;
     const size_t payload_start = wire->payload_offset;
-    const uint8_t descriptor = data[wire->path_offset - 1];
     const auto* payload = data.data() + payload_start;
     const size_t count = bytes - payload_start;
 
-    std::array<uint8_t, max_payload + 3> to_hash{};
-    size_t hash_header = 1;
-    to_hash[0] = result.type;
     if (result.type == 9) {
         // Firmware hashes the uint16_t path_len for TRACE, whose path contains SNR samples.
         if (result.hop_width != 1 || result.flood() || count < 9) return {};
-        to_hash[hash_header++] = descriptor;
-        to_hash[hash_header++] = 0;
     } else {
         for (size_t i = 0; i < wire->hops; ++i) {
             result.hops.push_back(hex(data.data() + wire->path_offset + i * result.hop_width, result.hop_width));
         }
     }
-    std::copy_n(payload, count, to_hash.begin() + hash_header);
-    result.hash = digest_packet(to_hash.data(), hash_header + count);
+    result.hash = wire_hash(data.data(), bytes, *wire);
 
     switch (result.type) {
     case 0: case 1: case 2: case 8:

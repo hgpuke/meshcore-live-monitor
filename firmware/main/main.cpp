@@ -92,9 +92,12 @@ meshmon::Traffic traffic{registry, [](const meshmon::Link& link) {
 
 void drain_live() {
     for (int i = 0; i < 4 && live::drain_one(traffic); ++i) {
-        monitor_ui::refresh_latest_chat();
-        if (history::batch_ready()) history::flush_due(esp_timer_get_time() / 1000, true);
+        if (history::batch_ready()) {
+            monitor_ui::refresh_latest_chat();
+            history::flush_due(esp_timer_get_time() / 1000, true);
+        }
     }
+    monitor_ui::refresh_latest_chat();
 }
 
 
@@ -547,6 +550,8 @@ void render_traffic(int64_t now, live::Status status) {
                  " visual_rejections=%" PRIu32 " sd_errors=%" PRIu32 " main_stack_unused_min=%u",
                  stats.frame_capacity_drops, stats.event_evictions, traffic_view.capacity_drops(), history::failures(),
                  unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+        DIAG_LOG("Route excluded: hop_limit=%" PRIu64 " unknown_endpoint=%" PRIu64 " missing_position=%" PRIu64,
+                 stats.hop_capacity_drops, stats.route_unknown_endpoint, stats.route_missing_position);
         memory("live traffic", true);
         batches = sum_us = max_us = map_pixels_sent = 0;
     }
@@ -707,6 +712,7 @@ void close_popup() {
 
 void switch_main_view() {
     if (active_view == requested_main && !rebuild_config) return;
+    const auto started = esp_timer_get_time();
     rebuild_config = false;
     close_popup();
     monitor_ui::close();
@@ -732,6 +738,7 @@ void switch_main_view() {
         else monitor_ui::open(main_root, active_view);
         add_main_navigation();
     }
+    DIAG_LOG("Main view index=%u switch_us=%" PRId64, unsigned(active_view), esp_timer_get_time() - started);
     memory("main view");
 }
 
@@ -1062,7 +1069,7 @@ extern "C" void app_main() {
     tzset();
     view_settings::load();
     view = requested_view = view_settings::home();
-    ESP_LOGI(tag, "MeshCore Live Monitor v0.6.1 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
+    ESP_LOGI(tag, "MeshCore Live Monitor v0.6.2 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
     memory("boot");
     init_display();
     memory("display");
