@@ -6,9 +6,10 @@
 #include "esp_timer.h"
 #include <algorithm>
 #include <cerrno>
+#include <cinttypes>
 #include <cstdio>
-#include <ctime>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <type_traits>
 
 namespace history {
@@ -36,27 +37,32 @@ public:
     }
     uint32_t begin() const { return base_ - old_count_; }
     uint32_t end() const { return base_ + active_count_ + queued_; }
-    bool push(Row& row) {
+    bool rotated() const { return base_ > 1; }
+    bool pending() const { return queued_ != 0; }
+    bool batch_ready() const { return queued_ && (queued_ == Batch || active_count_ + queued_ >= Limit); }
+    bool push(const Row& row) {
         if (!mounted) return false;
-        if (queued_ == Batch || active_count_ + queued_ == Limit) flush();
-        if (active_count_ == Limit && !rotate()) { storage_error(); return false; }
-        if (queued_ == Batch || active_count_ + queued_ == Limit) { storage_error(); return false; }
+        if (queued_ == Batch) { storage_error(); return false; }
         auto& queued = queue_[queued_++];
         queued = row;
         queued.crc = checksum(queued);
         return true;
     }
     void flush() {
-        if (!queued_) return;
-        FILE* file = std::fopen(active_path_, "r+b");
-        if (!file && errno == ENOENT) file = std::fopen(active_path_, "w+b");
-        if (!file) { storage_error(); return; }
-        const auto wrote = std::fseek(file, active_count_ * sizeof(Row), SEEK_SET) == 0
-                         ? std::fwrite(queue_.data(), sizeof(Row), queued_, file) : 0;
-        const bool synced = std::fclose(file) == 0;
-        if (!synced || wrote != queued_) { storage_error(); return; }
-        active_count_ += queued_;
-        queued_ = 0;
+        while (queued_) {
+            if (active_count_ == Limit && !rotate()) { storage_error(); return; }
+            const auto count = std::min<size_t>(queued_, Limit - active_count_);
+            FILE* file = std::fopen(active_path_, "r+b");
+            if (!file && errno == ENOENT) file = std::fopen(active_path_, "w+b");
+            if (!file) { storage_error(); return; }
+            const auto wrote = std::fseek(file, active_count_ * sizeof(Row), SEEK_SET) == 0
+                             ? std::fwrite(queue_.data(), sizeof(Row), count, file) : 0;
+            const bool synced = std::fclose(file) == 0;
+            if (!synced || wrote != count) { storage_error(); return; }
+            active_count_ += count;
+            queued_ -= count;
+            std::move(queue_.begin() + count, queue_.begin() + count + queued_, queue_.begin());
+        }
     }
     bool get(uint32_t sequence, Row& row) const {
         bool found = false;
@@ -64,11 +70,15 @@ public:
         return found;
     }
     template<class Visitor>
-    void scan(uint32_t& seq, bool older, size_t steps, Visitor visit, int64_t deadline = INT64_MAX) const {
+    bool scan(uint32_t& seq, bool older, size_t steps, Visitor visit, int64_t deadline = INT64_MAX,
+              uint32_t floor = 0, uint32_t ceiling = UINT32_MAX) const {
         FILE* file = nullptr;
         const char* opened = nullptr;
         Row value;
-        while (steps-- && seq >= begin() && seq < end() && esp_timer_get_time() < deadline) {
+        bool ok = true;
+        floor = std::max(floor, begin());
+        ceiling = std::min(ceiling, end());
+        while (steps-- && seq >= floor && seq < ceiling && esp_timer_get_time() < deadline) {
             const auto position = seq;
             if (older) --seq;
             else ++seq;
@@ -85,11 +95,13 @@ public:
                 opened = path;
             }
             const auto index = position - (old ? begin() : base_);
-            if (file && std::fseek(file, index * sizeof(Row), SEEK_SET) == 0 &&
-                std::fread(&value, sizeof value, 1, file) == 1 && checksum(value) == value.crc &&
-                !visit(position, value)) break;
+            if (!file || std::fseek(file, index * sizeof(Row), SEEK_SET) != 0 ||
+                std::fread(&value, sizeof value, 1, file) != 1 || checksum(value) != value.crc) {
+                ok = false;
+            } else if (!visit(position, value)) break;
         }
         if (file) std::fclose(file);
+        return ok;
     }
 private:
     static uint32_t checksum(const Row& row) {
@@ -139,21 +151,30 @@ void start(bool sd_ready) {
 
 bool available() { return mounted; }
 uint32_t failures() { return failed; }
+bool batch_ready() { return packets.batch_ready() || chats.batch_ready(); }
 
 void flush_due(int64_t now_ms, bool force) {
     if (!mounted || (!force && now_ms - last_flush < flush_interval)) return;
-    packets.flush();
+    const auto start = esp_timer_get_time();
+    const bool log_chat = diagnostics::enabled() && chats.pending();
     chats.flush();
+    if (log_chat) DIAG_LOG("Chat SD batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
+                           esp_timer_get_time() - start, esp_timer_get_time() / 1000);
+    packets.flush();
     last_flush = now_ms;
 }
 
-void record(const meshmon::Observation& report, const meshmon::Registry& registry, uint32_t event, bool first) {
+void record(const meshmon::Observation& report, const meshmon::Registry& registry,
+            uint32_t event, bool first, int64_t received_ms) {
     if (!mounted) return;
     PacketRow row{};
     row.bytes = meshmon::packet_bytes(report.wire_hex, row.raw.data(), row.raw.size());
     if (!row.bytes) return;
-    const auto now = std::time(nullptr);
-    if (now >= 1577836800 && now <= UINT32_MAX) row.utc = now;
+    timeval wall{};
+    gettimeofday(&wall, nullptr);
+    const auto age_us = esp_timer_get_time() - received_ms * 1000;
+    const auto utc = (int64_t(wall.tv_sec) * 1'000'000 + wall.tv_usec - age_us) / 1'000'000;
+    if (utc >= 1577836800 && utc <= UINT32_MAX) row.utc = utc;
     row.boot = boot;
     row.event = event;
     row.hash = report.packet.hash;
@@ -173,24 +194,50 @@ void record(const meshmon::Observation& report, const meshmon::Registry& registr
         // A zero-hop Flood TX can be the origin. Do not equate receivers or forwarding relays with senders.
         if (row.has_observer) { row.sender = row.observer; row.sender_bytes = row.sender.size(); }
     }
+    if (row.type == 5) {
+        const auto end = seen_chat.begin() + seen_count;
+        if (std::find(seen_chat.begin(), end, row.hash) != end) {
+            DIAG_LOG("Chat duplicate hash=%s mqtt_ms=%" PRId64, meshmon::hash_text(row.hash).c_str(), received_ms);
+        } else {
+            ChatRow chat{};
+            chat.hash = row.hash;
+            const auto started = esp_timer_get_time();
+            if (meshmon::decode_public_chat(row.raw.data(), row.bytes, chat.message) && chats.push(chat)) {
+                remember(chat.hash);
+                DIAG_LOG("Chat decoded hash=%s mqtt_ms=%" PRId64 " ready_ms=%" PRId64
+                         " decrypt_us=%" PRId64 " sent_utc=%" PRIu32 " received_utc=%" PRIu32,
+                         meshmon::hash_text(row.hash).c_str(), received_ms,
+                         esp_timer_get_time() / 1000, esp_timer_get_time() - started, chat.message.sent_at, row.utc);
+            }
+        }
+    }
     packets.push(row);
-    if (row.type != 5 || std::find(seen_chat.begin(), seen_chat.begin() + seen_count, row.hash) != seen_chat.begin() + seen_count) return;
-    ChatRow chat{};
-    chat.hash = row.hash;
-    if (meshmon::decode_public_chat(row.raw.data(), row.bytes, chat.message) && chats.push(chat)) remember(chat.hash);
 }
 
 uint32_t packet_begin() { return packets.begin(); }
 uint32_t packet_end() { return packets.end(); }
+bool packet_log_rotated() { return packets.rotated(); }
 uint32_t chat_begin() { return chats.begin(); }
 uint32_t chat_end() { return chats.end(); }
 bool packet(uint32_t seq, PacketRow& row) { return packets.get(seq, row) && row.bytes && row.type < 16; }
-bool chat(uint32_t seq, ChatRow& row) { return chats.get(seq, row); }
+void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit) {
+    auto cursor = newest;
+    chats.scan(cursor, true, count, [&](uint32_t position, const ChatRow& row) {
+        visit(newest - position, row);
+        return true;
+    });
+}
 
 void scan_packets(uint32_t& cursor, bool older, int type, bool events_only, uint32_t* matches, size_t capacity, size_t& found) {
     packets.scan(cursor, older, 192, [&](uint32_t seq, const PacketRow& row) {
         if (row.bytes && row.type < 16 && (type < 0 || row.type == type) && (!events_only || row.first)) matches[found++] = seq;
         return found < capacity;
     }, esp_timer_get_time() + 10'000);
+}
+
+bool scan_events(uint32_t& cursor, bool older, uint32_t from, uint32_t end, EventVisitor visit, void* context) {
+    return packets.scan(cursor, older, 192, [&](uint32_t, const PacketRow& row) {
+        return !row.first || !row.utc || visit(row.utc, context);
+    }, esp_timer_get_time() + 8'000, from, end);
 }
 } // namespace history

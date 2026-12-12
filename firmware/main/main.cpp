@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -82,12 +83,20 @@ meshmon::MonitorStats summary;
 void record_activity(const meshmon::Node& node, int64_t time_ms, const meshmon::Signal* signal);
 void record_report(const meshmon::Observation& report, uint64_t event, bool first, int64_t time_ms) {
     registry.count_report(report.observer);
-    if (first) summary.event(report.packet.type, static_cast<uint32_t>(time_ms / 1000));
-    history::record(report, registry, static_cast<uint32_t>(event), first);
+    if (first) summary.event(report.packet.type);
+    history::record(report, registry, static_cast<uint32_t>(event), first, time_ms);
 }
 meshmon::Traffic traffic{registry, [](const meshmon::Link& link) {
     traffic_view.on_link(link, view, esp_timer_get_time() / 1000);
 }, {6, 4, 12, 16}, record_activity, record_report};
+
+void drain_live() {
+    for (int i = 0; i < 4 && live::drain_one(traffic); ++i) {
+        monitor_ui::refresh_latest_chat();
+        if (history::batch_ready()) history::flush_due(esp_timer_get_time() / 1000, true);
+    }
+}
+
 
 struct Marker {
     const meshmon::Node* node;
@@ -119,14 +128,13 @@ struct RenderTiming {
 RenderTiming measured;
 View active_view = View::Map, requested_main = View::Map;
 lv_obj_t* main_root;
-lv_obj_t* events_label;
-lv_obj_t* wifi_label;
-lv_obj_t* mqtt_label;
-lv_obj_t* reports_label;
 lv_obj_t* attribution;
-lv_obj_t* status_bar;
-lv_obj_t* region_label;
-std::array<lv_obj_t*, 5> navigation_controls;
+lv_obj_t* startup_status;
+int64_t startup_until;
+lv_obj_t* config_status;
+lv_obj_t* config_diagnostics;
+bool rebuild_config = false;
+std::array<lv_obj_t*, 3> navigation_controls;
 bool sd_ready = false, map_ready = false;
 bool maintenance_requested = false, server_ready = false, stop_failed = false;
 lv_obj_t* maintenance_panel = nullptr;
@@ -136,7 +144,6 @@ lv_obj_t* popup = nullptr;
 lv_obj_t* popup_panel = nullptr;
 lv_obj_t* popup_title = nullptr;
 lv_obj_t* popup_text = nullptr;
-lv_obj_t* theme_label = nullptr;
 const Marker* selected_marker = nullptr;
 meshmon::Point tap_point{};
 uint32_t popup_updated_s = 0;
@@ -391,7 +398,7 @@ void apply_navigation() {
 }
 
 void open_node(meshmon::Point point);
-void open_settings();
+void show_configuration();
 
 void drag_map(lv_event_t* event) {
     if (!map_ready) return;
@@ -427,7 +434,7 @@ void drag_map(lv_event_t* event) {
 
 lv_obj_t* map_button(lv_obj_t* terrain, int row, const char* text) {
     auto* button = button_with_label(terrain, 34, 32, text, &lv_font_montserrat_16);
-    lv_obj_set_pos(button, width - 42, 8 + row * 36);
+    lv_obj_set_pos(button, width - 42, 43 + row * 36);
     return button;
 }
 
@@ -461,35 +468,22 @@ void navigation_buttons(lv_obj_t* terrain) {
             lv_obj_add_event_cb(button, button_event, code, &controls[i]);
         }
     }
-    if (sd_ready) {
-        navigation_controls[3] = map_button(terrain, 3, "SD");
-        lv_obj_add_event_cb(navigation_controls[3], [](lv_event_t*) { maintenance_requested = true; }, LV_EVENT_CLICKED, nullptr);
-    }
-    navigation_controls[4] = map_button(terrain, 4, LV_SYMBOL_SETTINGS);
-    lv_obj_add_event_cb(navigation_controls[4], [](lv_event_t*) { open_settings(); }, LV_EVENT_CLICKED, nullptr);
 }
 
-void count_label(lv_obj_t* label, uint64_t count, const char* text) {
-    const char* unit = "";
-    if (count >= 1'000'000) {
-        count /= 1'000'000;
-        unit = "M";
-    } else if (count >= 10'000) {
-        count /= 1000;
-        unit = "k";
-    }
-    lv_label_set_text_fmt(label, "%" PRIu64 "%s %s", count, unit, text);
+void set_label(lv_obj_t* label, const char* text) {
+    if (std::strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
 }
 
-void update_status(live::Status current, uint64_t events) {
-    static live::Status previous{nullptr, nullptr, UINT32_MAX, 0};
-    static uint64_t previous_events = UINT64_MAX;
-    if (current.wifi != previous.wifi) lv_label_set_text_static(wifi_label, current.wifi);
-    if (current.mqtt != previous.mqtt) lv_label_set_text_static(mqtt_label, current.mqtt);
-    if (current.reports != previous.reports) count_label(reports_label, current.reports, "rapp");
-    if (events != previous_events) count_label(events_label, events, "unika");
-    previous = current;
-    previous_events = events;
+void update_startup_status(live::Status current, int64_t now) {
+    if (!startup_status) return;
+    if (live::mqtt_online() || now >= startup_until) {
+        lv_obj_delete(startup_status);
+        startup_status = nullptr;
+        return;
+    }
+    char text[64];
+    std::snprintf(text, sizeof text, "LPI   %s   %s", current.wifi, current.mqtt);
+    set_label(startup_status, text);
 }
 
 void log_render_timing(const char* type, const RenderTiming& timing, int64_t wall_ms) {
@@ -573,8 +567,8 @@ void project_map() {
     if (!detail) strip_map.project(view);
     const auto& current = detail ? *detail : map;
     place_label_count = 0;
-    constexpr lv_area_t buttons{435, 6, 474, 186};
-    constexpr lv_area_t menu_button{8, 5, 73, 39};
+    constexpr lv_area_t buttons{435, 41, 474, 149};
+    constexpr lv_area_t menu_button{403, 2, 478, 38};
     lv_point_t credit_size{};
     lv_text_get_size(&credit_size, map_credit(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
     const lv_area_t credit{width - 8 - credit_size.x, meshmon::Viewport::height - 18,
@@ -680,29 +674,19 @@ void show(const char* map_status, bool first = true) {
     lv_obj_set_style_text_font(attribution, &map_text, 0);
     update_map_display(map_status);
 
-    status_bar = lv_obj_create(screen);
-    lv_obj_remove_style_all(status_bar);
-    lv_obj_remove_flag(status_bar, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(status_bar, 0, meshmon::Viewport::height);
-    lv_obj_set_size(status_bar, width, height - meshmon::Viewport::height);
-    lv_obj_set_style_bg_opa(status_bar, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(status_bar, lv_color_hex(ui_palette().panel), 0);
-    const auto status_field = [&](int x) {
-        auto* label = lv_label_create(status_bar);
-        lv_obj_set_style_text_color(label, lv_color_hex(ui_palette().text), 0);
-        lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
-        lv_obj_set_pos(label, x, 7);
-        return label;
-    };
-    wifi_label = status_field(50);
-    mqtt_label = status_field(158);
-    reports_label = status_field(271);
-    events_label = status_field(374);
-    region_label = status_field(8);
-    lv_label_set_text_static(region_label, "LPI");
-    update_status({"WiFi", "MQTT av", 0, 0}, 0);
     add_main_navigation();
     if (first) {
+        startup_until = esp_timer_get_time() / 1000 + 25'000;
+        startup_status = lv_label_create(screen);
+        lv_obj_set_size(startup_status, width, 32);
+        lv_obj_set_pos(startup_status, 0, height - 32);
+        lv_obj_set_style_bg_opa(startup_status, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(startup_status, lv_color_hex(ui_palette().panel), 0);
+        lv_obj_set_style_text_color(startup_status, lv_color_hex(ui_palette().text), 0);
+        lv_obj_set_style_text_font(startup_status, &map_text_14, 0);
+        lv_obj_set_style_pad_top(startup_status, 7, 0);
+        lv_obj_set_style_pad_left(startup_status, 8, 0);
+        lv_label_set_text_static(startup_status, "LPI   Startar WiFi");
         lv_refr_now(nullptr);
         ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
         memory("first frame");
@@ -714,7 +698,7 @@ void show(const char* map_status, bool first = true) {
 void close_popup() {
     if (!popup) return;
     auto* overlay = popup;
-    popup = popup_panel = popup_title = popup_text = theme_label = nullptr;
+    popup = popup_panel = popup_title = popup_text = nullptr;
     selected_marker = nullptr;
     popup_updated_s = 0;
     lv_obj_delete(overlay);
@@ -722,11 +706,13 @@ void close_popup() {
 }
 
 void switch_main_view() {
-    if (active_view == requested_main) return;
+    if (active_view == requested_main && !rebuild_config) return;
+    rebuild_config = false;
     close_popup();
     monitor_ui::close();
     traffic_view.detach();
     lv_obj_delete(main_root);
+    startup_status = config_status = config_diagnostics = nullptr;
     if (active_view == View::Map) {
         // Keep the latest requested viewport, even if a redraw is still in flight.
         if (view_pending) view = requested_view;
@@ -742,7 +728,8 @@ void switch_main_view() {
         refresh_markers(true);
         if (map_ready) traffic_view.navigate(view, false); // LVGL invalidates the newly created view.
     } else {
-        monitor_ui::open(main_root, active_view);
+        if (active_view == View::Config) show_configuration();
+        else monitor_ui::open(main_root, active_view);
         add_main_navigation();
     }
     memory("main view");
@@ -877,52 +864,57 @@ void open_node(meshmon::Point point) {
     memory("node panel open");
 }
 
-void apply_theme() {
-    const auto& colors = ui_palette();
-    lv_obj_set_style_bg_color(status_bar, lv_color_hex(colors.panel), 0);
-    lv_obj_set_style_bg_color(main_root, lv_color_hex(colors.panel), 0);
-    for (auto* label : {region_label, wifi_label, mqtt_label, reports_label, events_label, attribution}) {
-        lv_obj_set_style_text_color(label, lv_color_hex(colors.text), 0);
-    }
-    for (auto* button : navigation_controls) if (button) style_button(button);
-    monitor_ui::restyle_navigation();
-    style_popup();
-    if (map_ready) {
-        navigation_started_us = esp_timer_get_time();
-        traffic_view.navigate(view);
-    }
-}
-
-void open_settings() {
-    if (!create_popup("Kartinställningar", 206)) return;
-    const auto add = [](const char* text, int y, lv_event_cb_t action) {
-        auto* control = button_with_label(popup_panel, 364, 33, text);
-        lv_obj_set_pos(control, 14, y);
-        lv_obj_add_event_cb(control, action, LV_EVENT_CLICKED, nullptr);
+void show_configuration() {
+    auto add_label = [](const char* text, int x, int y, const lv_font_t* font) {
+        auto* label = lv_label_create(main_root);
+        lv_obj_set_pos(label, x, y);
+        lv_obj_set_width(label, width - x - 8);
+        lv_obj_set_style_text_color(label, lv_color_hex(ui_palette().text), 0);
+        lv_obj_set_style_text_font(label, font, 0);
+        lv_label_set_text_static(label, text);
+        return label;
+    };
+    auto add = [](const char* text, int x, int y, int w, lv_event_cb_t action, lv_obj_t* note) {
+        auto* control = button_with_label(main_root, w, 38, text);
+        lv_obj_set_pos(control, x, y);
+        lv_obj_add_event_cb(control, action, LV_EVENT_CLICKED, note);
         return control;
     };
-    const auto theme_name = [] { return view_settings::dark() ? "Tema: Mörkt" : "Tema: Ljust"; };
-    auto* theme = add(theme_name(), 38, [](lv_event_t*) {
-        if (view_settings::save_theme(!view_settings::dark())) {
-            lv_label_set_text_static(theme_label, view_settings::dark() ? "Tema: Mörkt" : "Tema: Ljust");
-            apply_theme();
-        } else lv_label_set_text_static(popup_text, "Kunde inte spara temat");
-    });
-    theme_label = lv_obj_get_child(theme, 0);
-    add("Spara aktuellt utsnitt som hem", 78, [](lv_event_t*) {
-        lv_label_set_text_static(popup_text, view_settings::save_home(view) ? "Hemposition sparad" : "Sparning misslyckades");
-    });
-    add("Återställ ursprunglig hemposition", 118, [](lv_event_t*) {
+    config_status = add_label("", 10, 48, &map_text_14);
+    auto* note = add_label("", 10, 246, &map_text_14);
+    add(view_settings::dark() ? "Tema: Mörkt" : "Tema: Ljust", 10, 101, 218, [](lv_event_t* ev) {
+        if (view_settings::save_theme(!view_settings::dark())) rebuild_config = true;
+        else lv_label_set_text_static(static_cast<lv_obj_t*>(lv_event_get_user_data(ev)), "Kunde inte spara temat");
+    }, note);
+    auto* diag = add("Diagnostik", 242, 101, 228, [](lv_event_t* ev) {
+        if (!diagnostics::save(!diagnostics::enabled()))
+            lv_label_set_text_static(static_cast<lv_obj_t*>(lv_event_get_user_data(ev)), "Kunde inte spara diagnostikläget");
+    }, note);
+    config_diagnostics = lv_obj_get_child(diag, 0);
+    add("Spara utsnitt som hem", 10, 150, 218, [](lv_event_t* ev) {
+        lv_label_set_text_static(static_cast<lv_obj_t*>(lv_event_get_user_data(ev)),
+                                 view_settings::save_home(view) ? "Hemposition sparad" : "Sparning misslyckades");
+    }, note);
+    add("Återställ hemposition", 242, 150, 228, [](lv_event_t* ev) {
         if (view_settings::reset_home()) {
-            requested_view = view_settings::home();
-            view_pending = map_ready;
-            lv_label_set_text_static(popup_text, "Hemposition återställd");
-        } else lv_label_set_text_static(popup_text, "Återställning misslyckades");
-    });
-    lv_obj_set_pos(popup_text, 14, 170);
-    lv_obj_set_width(popup_text, 250);
-    lv_label_set_text_static(popup_text, "");
-    memory("settings panel open");
+            view = requested_view = view_settings::home();
+            lv_label_set_text_static(static_cast<lv_obj_t*>(lv_event_get_user_data(ev)), "Regional hemposition återställd");
+        } else lv_label_set_text_static(static_cast<lv_obj_t*>(lv_event_get_user_data(ev)), "Återställning misslyckades");
+    }, note);
+    auto* sd = add("SD-underhåll och kartuppladdning", 10, 199, 460, [](lv_event_t*) {
+        maintenance_requested = true;
+    }, nullptr);
+    if (!sd_ready) lv_obj_add_state(sd, LV_STATE_DISABLED);
+}
+
+void update_configuration(live::Status status) {
+    char text[144];
+    std::snprintf(text, sizeof text, "LPI   %s   %s%s\n%s   %s   %s", status.wifi, status.mqtt,
+                  live::tls_ready() ? "" : "   Tid ej synkad",
+                  sd_ready ? "SD OK" : "SD saknas", map_ready ? "Karta OK" : "Kartfel",
+                  registry.nodes().empty() ? "Nodregister tomt" : "Nodregister OK");
+    set_label(config_status, text);
+    set_label(config_diagnostics, diagnostics::enabled() ? "Diagnostik: På" : "Diagnostik: Av");
 }
 
 void update_maintenance_address() {
@@ -948,26 +940,25 @@ void open_maintenance() {
     lv_obj_remove_flag(maintenance_panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(maintenance_panel, width, height);
     lv_obj_set_style_bg_opa(maintenance_panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(maintenance_panel, lv_color_hex(0xf4f7f8), 0);
+    lv_obj_set_style_bg_color(maintenance_panel, lv_color_hex(ui_palette().panel), 0);
     auto* title = lv_label_create(maintenance_panel);
-    lv_label_set_text_static(title, "SD-underhall");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
+    lv_label_set_text_static(title, "SD-underhåll");
+    lv_obj_set_style_text_font(title, &map_text_14, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(ui_palette().text), 0);
     lv_obj_align(title, LV_ALIGN_CENTER, 0, -55);
     maintenance_info = lv_label_create(maintenance_panel);
     lv_label_set_text_static(maintenance_info, "Startar...");
-    lv_obj_set_style_text_font(maintenance_info, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(maintenance_info, &map_text_14, 0);
+    lv_obj_set_style_text_color(maintenance_info, lv_color_hex(ui_palette().text), 0);
     lv_obj_center(maintenance_info);
-    auto* close = lv_button_create(maintenance_panel);
-    lv_obj_set_size(close, 110, 42);
+    auto* close = button_with_label(maintenance_panel, 110, 42, "Avsluta");
     lv_obj_align(close, LV_ALIGN_CENTER, 0, 60);
-    auto* label = lv_label_create(close);
-    lv_label_set_text_static(label, "Avsluta");
-    lv_obj_center(label);
     lv_obj_add_event_cb(close, [](lv_event_t*) { maintenance_requested = true; }, LV_EVENT_CLICKED, nullptr);
     lv_refr_now(nullptr);
 
+    summary.interrupt();
     live::pause_mqtt(true);
-    live::drain(traffic);
+    drain_live();
     history::flush_due(esp_timer_get_time() / 1000, true);
     memory("MQTT paused for SD");
     server_ready = sd_maintenance::start();
@@ -987,7 +978,7 @@ void close_maintenance() {
         } else {
             ESP_LOGW(tag, "SD reload failed; keeping the regional fallback");
         }
-        if (map_ready) {
+        if (map_ready && active_view == View::Map) {
             navigation_started_us = esp_timer_get_time();
             project_map();
             update_map_display(map_credit());
@@ -1005,8 +996,9 @@ void close_maintenance() {
 void refresh_nodes_if_due() {
     static int64_t next_try = 0;
     if (!sd_ready || maintenance_panel || !live::tls_ready() || esp_timer_get_time() < next_try) return;
+    summary.interrupt();
     live::pause_mqtt(true);
-    live::drain(traffic);
+    drain_live();
     history::flush_due(esp_timer_get_time() / 1000, true);
     ESP_LOGI(tag, "CoreScope refresh starting; MQTT paused");
     memory("MQTT paused for HTTPS");
@@ -1066,9 +1058,11 @@ void restore_detail_map() {
 
 extern "C" void app_main() {
     diagnostics::load();
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
     view_settings::load();
     view = requested_view = view_settings::home();
-    ESP_LOGI(tag, "MeshCore Live Monitor v0.6 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
+    ESP_LOGI(tag, "MeshCore Live Monitor v0.6.1 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
     memory("boot");
     init_display();
     memory("display");
@@ -1104,7 +1098,7 @@ extern "C" void app_main() {
 
     live::start();
     while (true) {
-        if (!maintenance_panel) live::drain(traffic);
+        if (!maintenance_panel) drain_live();
         lv_timer_handler();
         if (maintenance_requested) {
             maintenance_requested = false;
@@ -1113,26 +1107,34 @@ extern "C" void app_main() {
         }
         refresh_nodes_if_due();
         const auto status = live::poll();
+        const auto utc = std::time(nullptr);
+        summary.sample(utc >= 1577836800 && utc <= UINT32_MAX ? utc : 0,
+                       live::mqtt_online() && sd_ready,
+                       status.queue_full + status.oversized + status.malformed + status.interrupted +
+                           history::failures() + static_cast<uint32_t>(traffic.stats().rejected));
         if (maintenance_panel) {
             update_maintenance_address();
             traffic.expire(esp_timer_get_time() / 1000);
             delay_ms(20);
             continue;
         }
-        live::drain(traffic);
+        drain_live();
         switch_main_view();
         if (active_view == View::Map) {
             restore_detail_map();
             apply_navigation();
         }
-        live::drain(traffic);
+        drain_live();
         const auto now = esp_timer_get_time() / 1000;
         traffic.expire(now);
         refresh_markers();
         if (active_view == View::Map) {
             update_node_popup(static_cast<uint32_t>(now / 1000) + 1);
-            update_status(status, traffic.stats().events);
+            update_startup_status(status, now);
+        } else if (active_view == View::Config) {
+            update_configuration(status);
         } else {
+            monitor_ui::refresh_latest_chat();
             monitor_ui::update(now, registry, summary, traffic.stats(), status, traffic_view.capacity_drops());
         }
         render_traffic(now, status);

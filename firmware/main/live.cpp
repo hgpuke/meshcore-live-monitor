@@ -407,15 +407,14 @@ Status poll() {
     return {wifi_text, mqtt_text, reports, filtered, queue_full, oversized, malformed, interrupted, queue_peak};
 }
 
-void drain(meshmon::Traffic& traffic) {
-    auto index = read.load(std::memory_order_relaxed);
-    const auto end = written.load(std::memory_order_acquire);
-    while (index != end) {
-        const auto message = messages[index % queue_size];
-        read.store(++index, std::memory_order_release);
-        traffic.ingest({message.topic.data(), message.topic_size},
-                       {message.payload.data(), message.payload_size}, message.time_ms);
-    }
+bool drain_one(meshmon::Traffic& traffic) {
+    const auto index = read.load(std::memory_order_relaxed);
+    if (index == written.load(std::memory_order_acquire)) return false;
+    const auto message = messages[index % queue_size];
+    read.store(index + 1, std::memory_order_release);
+    traffic.ingest({message.topic.data(), message.topic_size},
+                   {message.payload.data(), message.payload_size}, message.time_ms);
+    return true;
 }
 
 } // namespace live

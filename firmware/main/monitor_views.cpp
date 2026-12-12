@@ -2,6 +2,7 @@
 #include "history.hpp"
 #include "ui_widgets.hpp"
 #include "memory.hpp"
+#include "esp_timer.h"
 
 #include <algorithm>
 #include <array>
@@ -9,32 +10,44 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <numeric>
+#include <memory>
+#include <new>
 
 namespace monitor_ui {
 namespace {
 constexpr int W = meshmon::Viewport::width;
-constexpr auto views = std::array{View::Map, View::Chat, View::Packets, View::Stats};
-constexpr const char* names[] = {"Karta", "Public Chat", "Paketmonitor", "Statistik"};
+constexpr auto views = std::array{View::Map, View::Chat, View::Packets, View::Stats, View::Config};
+constexpr const char* names[] = {"Karta", "Public Chat", "Paketmonitor", "Statistik", "Konfiguration"};
 constexpr const char* types[] = {"REQ", "RESPONSE", "TXT", "ACK", "ADVERT", "GRP TXT", "GRP DATA", "ANON REQ",
                                 "PATH", "TRACE", "MULTIPART", "CONTROL", "12", "13", "14", "RAW"};
 constexpr const char* filter_items = "Alla typer\nREQ\nRESPONSE\nTXT\nACK\nADVERT\nGRP TXT\nGRP DATA\nANON REQ\nPATH\nTRACE\nMULTIPART\nCONTROL\n12\n13\n14\nRAW";
 constexpr const char* routes[] = {"Transport Flood", "Flood", "Direct", "Transport Direct"};
 constexpr const char* directions[] = {"?", "RX", "TX"};
-constexpr size_t page_rows = 4;
+constexpr size_t page_rows = 10, chat_rows = 8;
+constexpr int header_h = 36, rail_x = 405, packet_y = 57, packet_row_h = 26;
+constexpr std::array<int, 5> column_x{0, 68, 148, 298, 354};
+struct PacketLine {
+    char time[10], station[38], rssi[10], snr[10];
+    uint8_t type;
+    bool valid;
+};
+struct List {
+    std::array<uint32_t, page_rows> rows{}, matches{};
+    std::array<lv_obj_t*, chat_rows> authors{}, messages{};
+    meshmon::PacketHash latest_hash{};
+    lv_obj_t* area = nullptr;
+};
+std::unique_ptr<List> list;
+std::unique_ptr<std::array<PacketLine, page_rows>> lines;
 enum class Content { List, Detail, Raw };
 View current;
 lv_obj_t* root = nullptr;
 lv_obj_t* menu = nullptr;
-lv_obj_t* menu_button = nullptr;
 lv_obj_t* content = nullptr;
 lv_obj_t* body = nullptr;
 lv_obj_t* older_button = nullptr;
 lv_obj_t* newer_button = nullptr;
 lv_obj_t* mode_button = nullptr;
-std::array<lv_obj_t*, page_rows> row_buttons{};
-std::array<uint32_t, page_rows> rows{};
-std::array<uint32_t, page_rows> matches{};
 std::array<lv_obj_t*, 2> charts{};
 Select navigate_to = nullptr;
 const meshmon::MonitorStats* chart_stats = nullptr;
@@ -104,11 +117,34 @@ void station(char* text, size_t size, const meshmon::Registry& registry, const u
     } else std::snprintf(text, size, "%s (prefix)", id);
 }
 
-void timestamp(char (&out)[28], uint32_t utc, bool full) {
+void local_time(char* out, size_t size, uint32_t utc, const char* format) {
     const auto time = static_cast<std::time_t>(utc);
     std::tm split{};
-    if (!utc || !gmtime_r(&time, &split)) { std::strcpy(out, "Okänd tid"); return; }
-    std::strftime(out, sizeof out, full ? "%Y-%m-%d %H:%M:%S UTC" : "%H:%M:%S", &split);
+    if (!utc || !localtime_r(&time, &split)) { std::snprintf(out, size, "–"); return; }
+    std::strftime(out, size, format, &split);
+}
+
+void timestamp(char (&out)[28], uint32_t utc, bool full) {
+    local_time(out, sizeof out, utc, full ? "%Y-%m-%d %H:%M:%S %Z" : "%H:%M:%S");
+}
+
+void draw_text(lv_layer_t* layer, const char* text, const lv_area_t& area,
+               const lv_font_t* font = &map_text_14, lv_text_align_t align = LV_TEXT_ALIGN_LEFT) {
+    lv_draw_label_dsc_t draw;
+    lv_draw_label_dsc_init(&draw);
+    draw.font = font;
+    draw.color = lv_color_hex(ui_palette().text);
+    draw.text = text;
+    draw.align = align;
+    draw.text_local = true;
+    lv_draw_label(layer, &draw, &area);
+}
+
+void rect(lv_layer_t* layer, const lv_area_t& area, uint32_t color) {
+    lv_draw_rect_dsc_t draw;
+    lv_draw_rect_dsc_init(&draw);
+    draw.bg_color = lv_color_hex(color);
+    lv_draw_rect(layer, &draw, &area);
 }
 
 void scan_from(uint32_t from, bool descending, bool latest = false) {
@@ -128,162 +164,223 @@ void newest() {
 
 void change_selection() {
     shown = 0;
-    for (auto* button : row_buttons) lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(list->area);
     newest();
 }
 
-void older_click(lv_event_t*) { if (!scanning && shown) scan_from(rows[shown - 1] - 1, true); }
-void newer_click(lv_event_t*) { if (!scanning && shown) scan_from(rows[0] + 1, false); }
+void older_click(lv_event_t*) { if (!scanning && shown) scan_from(list->rows[shown - 1] - 1, true); }
+void newer_click(lv_event_t*) { if (!scanning && shown) scan_from(list->rows[0] + 1, false); }
+
+void packet_area_draw(lv_event_t* ev) {
+    auto* layer = lv_event_get_layer(ev);
+    lv_area_t coords;
+    lv_obj_get_coords(lv_event_get_target_obj(ev), &coords);
+    for (size_t i = 0; i < shown; ++i) {
+        const auto& row = (*lines)[i];
+        const int y = coords.y1 + int(i) * packet_row_h;
+        if (!row.valid || y + packet_row_h <= layer->_clip_area.y1 || y > layer->_clip_area.y2) continue;
+        const char* parts[] = {row.time, types[row.type], row.station, row.rssi, row.snr};
+        for (size_t column = 0; column < column_x.size(); ++column) {
+            const int x = coords.x1 + column_x[column];
+            const int right = column + 1 < column_x.size() ? coords.x1 + column_x[column + 1] - 4 : coords.x2;
+            draw_text(layer, parts[column], {x, y + 4, right, y + packet_row_h - 2}, &map_text);
+        }
+        rect(layer, {coords.x1, y + packet_row_h - 1, coords.x2, y + packet_row_h - 1}, ui_palette().border);
+    }
+}
 
 void make_list(bool resume = false) {
     if (!resume) shown = 0;
-    older_button = control(content, "Äldre", 12, 232, 104, older_click);
-    newer_button = control(content, "Nyare", 125, 232, 104, newer_click);
-    control(content, "Senaste", 364, 232, 104, [](lv_event_t*) { newest(); });
-    body = label_at(content, "", 12, 12, 456);
+    auto* rail = lv_obj_create(content);
+    lv_obj_remove_style_all(rail);
+    lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(rail, rail_x, header_h);
+    lv_obj_set_size(rail, W - rail_x, 320 - header_h);
+    lv_obj_set_style_bg_opa(rail, LV_OPA_20, 0);
+    lv_obj_set_style_bg_color(rail, lv_color_hex(ui_palette().border), 0);
+    older_button = control(content, "Äldre", rail_x + 5, 47, 65, older_click);
+    newer_button = control(content, "Nyare", rail_x + 5, 94, 65, newer_click);
+    control(content, "Senaste", rail_x + 5, 141, 65, [](lv_event_t*) { newest(); });
+    body = label_at(content, "", 8, 41, rail_x - 17);
+    list->area = lv_obj_create(content);
+    lv_obj_remove_style_all(list->area);
+    lv_obj_set_size(list->area, rail_x - 17, 319 - (current == View::Chat ? header_h : packet_y));
     if (current == View::Chat) {
-        // Bounded page with full messages. Drag to scroll long UTF-8 text.
-        lv_obj_set_height(body, LV_SIZE_CONTENT);
-        auto* scroll = lv_obj_create(content);
-        lv_obj_remove_style_all(scroll);
-        lv_obj_set_pos(scroll, 12, 40);
-        lv_obj_set_size(scroll, 456, 185);
-        lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
-        lv_obj_set_parent(body, scroll);
-        lv_obj_set_pos(body, 0, 0);
-        label_at(content, "Uppgivna avsändarnamn · UTC", 12, 10, 456, &map_text);
+        lv_obj_set_pos(list->area, 8, header_h);
+        lv_obj_set_scroll_dir(list->area, LV_DIR_VER);
+        lv_obj_set_flex_flow(list->area, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(list->area, 0, 0);
+        const auto accent = view_settings::dark() ? 0x93d0ff : 0x205683;
+        for (size_t i = 0; i < chat_rows; ++i) {
+            auto* sender = list->authors[i] = label_at(list->area, "", 0, 0, rail_x - 17);
+            lv_obj_set_style_text_color(sender, lv_color_hex(accent), 0);
+            lv_obj_set_style_pad_top(sender, 4, 0);
+            lv_label_set_long_mode(sender, LV_LABEL_LONG_DOT);
+            lv_obj_set_height(sender, 21);
+            auto* line = list->messages[i] = label_at(list->area, "", 0, 0, rail_x - 17);
+            lv_obj_set_style_pad_bottom(line, 5, 0);
+            lv_obj_set_style_border_width(line, 1, 0);
+            lv_obj_set_style_border_side(line, LV_BORDER_SIDE_BOTTOM, 0);
+            lv_obj_set_style_border_color(line, lv_color_hex(ui_palette().border), 0);
+            lv_obj_add_flag(sender, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(line, LV_OBJ_FLAG_HIDDEN);
+        }
     } else {
-        lv_obj_set_pos(body, 12, 52);
-        auto* list = lv_dropdown_create(content);
-        lv_obj_set_size(list, 180, 34);
-        lv_obj_set_pos(list, 12, 6);
-        lv_obj_set_style_text_font(list, &map_text_14, 0);
-        lv_obj_set_style_bg_color(list, lv_color_hex(ui_palette().panel), 0);
-        color_text(list);
-        lv_dropdown_set_symbol(list, "v");
-        lv_dropdown_set_options_static(list, filter_items);
-        lv_dropdown_set_selected(list, filter + 1);
-        auto* options = lv_dropdown_get_list(list);
+        lv_obj_set_pos(body, 8, packet_y + 6);
+        lv_obj_set_pos(list->area, 8, packet_y);
+        lv_obj_remove_flag(list->area, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(list->area, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(list->area, packet_area_draw, LV_EVENT_DRAW_MAIN, nullptr);
+        lv_obj_add_event_cb(list->area, [](lv_event_t* ev) {
+            if (scanning) return;
+            auto* input = lv_indev_active();
+            if (!input) return;
+            lv_point_t p;
+            lv_indev_get_point(input, &p);
+            lv_area_t bounds;
+            lv_obj_get_coords(lv_event_get_target_obj(ev), &bounds);
+            if (p.y < bounds.y1) return;
+            const size_t row = (p.y - bounds.y1) / packet_row_h;
+            if (row < shown && (*lines)[row].valid) {
+                selected = list->rows[row];
+                target = Content::Detail;
+            }
+        }, LV_EVENT_CLICKED, nullptr);
+        static const char* headings[] = {"Tid", "Typ", "Nod", "RSSI", "SNR"};
+        for (size_t i = 0; i < column_x.size(); ++i)
+            label_at(content, headings[i], 8 + column_x[i], 38, 65, &map_text);
+        auto* types_menu = lv_dropdown_create(content);
+        lv_obj_set_size(types_menu, 104, 29);
+        lv_obj_set_pos(types_menu, 153, 4);
+        lv_obj_set_style_pad_all(types_menu, 5, 0);
+        lv_obj_set_style_text_font(types_menu, &map_text, 0);
+        lv_obj_set_style_bg_color(types_menu, lv_color_hex(ui_palette().panel), 0);
+        lv_obj_set_style_border_color(types_menu, lv_color_hex(ui_palette().border), 0);
+        color_text(types_menu);
+        lv_dropdown_set_symbol(types_menu, "v");
+        lv_dropdown_set_options_static(types_menu, filter_items);
+        lv_dropdown_set_selected(types_menu, filter + 1);
+        auto* options = lv_dropdown_get_list(types_menu);
         lv_obj_set_style_bg_color(options, lv_color_hex(ui_palette().panel), 0);
         lv_obj_set_style_bg_color(options, lv_color_hex(ui_palette().pressed), LV_PART_SELECTED);
         lv_obj_set_style_text_color(options, lv_color_hex(ui_palette().text), LV_PART_SELECTED);
         lv_obj_set_style_text_font(options, &map_text_14, 0);
+        lv_obj_set_style_pad_ver(options, 4, 0);
+        lv_obj_set_style_text_line_space(options, 12, 0);
         color_text(options);
-        lv_obj_add_event_cb(list, [](lv_event_t* e) {
+        lv_obj_add_event_cb(types_menu, [](lv_event_t* e) {
             filter = int(lv_dropdown_get_selected(lv_event_get_target_obj(e))) - 1;
             change_selection();
         }, LV_EVENT_VALUE_CHANGED, nullptr);
-        mode_button = control(content, events_only ? "Händelser" : "Observationer", 205, 6, 160, [](lv_event_t*) {
+        mode_button = control(content, events_only ? "Händelser" : "Observationer", 265, 4, 132, [](lv_event_t*) {
             events_only = !events_only;
             lv_label_set_text_static(lv_obj_get_child(mode_button, 0), events_only ? "Händelser" : "Observationer");
             change_selection();
         });
-        label_at(content, "UTC", 415, 14, 50, &map_text);
-        for (size_t i = 0; i < row_buttons.size(); ++i) {
-            auto* button = button_with_label(content, 456, 37, "");
-            lv_obj_set_pos(button, 12, 47 + i * 44);
-            auto* text = lv_obj_get_child(button, 0);
-            lv_obj_set_width(text, 432);
-            lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_LEFT, 0);
-            lv_label_set_long_mode(text, LV_LABEL_LONG_DOT);
-            lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_event_cb(button, [](lv_event_t* e) {
-                const auto index = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
-                if (!scanning && index < shown) { selected = rows[index]; target = Content::Detail; }
-            }, LV_EVENT_CLICKED, reinterpret_cast<void*>(i));
-            row_buttons[i] = button;
-        }
+        lv_obj_set_height(mode_button, 29);
     }
     enabled(older_button, false);
     enabled(newer_button, false);
     if (!resume) newest();
 }
 
-void draw_list(const meshmon::Registry& registry, uint32_t begin, uint32_t end) {
-    enabled(older_button, shown && rows[shown - 1] > begin);
-    enabled(newer_button, shown && rows[0] + 1 < end);
-    if (!shown) lv_label_set_text_static(body, history::available() ? "Ingen historik för urvalet" : "SD-kort saknas");
-    else if (current == View::Packets) lv_label_set_text_static(body, "");
-    if (current == View::Chat && shown) {
-        char text[560]{};
-        auto scroll = lv_obj_get_parent(body);
-        size_t used = 0;
-        for (size_t i = 0; i < shown; ++i) {
-            history::ChatRow row{};
-            if (!history::chat(rows[i], row)) continue;
-            row.message.text.back() = 0;
-            const std::string_view full(row.message.text.data());
-            const auto delim = full.find(": ");
-            char sender[80], date[28];
-            name_to(sender, sizeof sender, delim == full.npos || delim == 0 ? "Okänd avsändare" : full.substr(0, delim));
-            timestamp(date, row.message.sent_at, true);
-            auto message = delim == full.npos ? full : full.substr(delim + 2);
-            const int n = std::snprintf(text + used, sizeof text - used, "%s%s · %s\n%.*s",
-                                        i ? "\n\n" : "", sender, date, int(message.size()), message.data());
-            if (n < 0 || size_t(n) >= sizeof text - used) break;
-            used += n;
-        }
-        if (std::strcmp(lv_label_get_text(body), text)) {
-            lv_label_set_text(body, text);
-            lv_obj_scroll_to_y(scroll, 0, LV_ANIM_OFF);
-        }
-    } else if (current == View::Packets) {
-        for (size_t i = 0; i < row_buttons.size(); ++i) {
-            auto* button = row_buttons[i];
-            history::PacketRow row{};
-            if (i >= shown || !history::packet(rows[i], row)) { lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN); continue; }
-            char time[28], observer[52], line[148];
-            timestamp(time, row.utc, false);
-            station(observer, sizeof observer, registry, row.observer.data(), row.has_observer ? 32 : 0);
-            std::snprintf(line, sizeof line, "%s  %s  %08" PRIx32 "/%" PRIu32 " %s  %s",
-                          time, types[row.type], row.boot, row.event, row.first ? "ny" : "obs", observer);
-            lv_label_set_text(lv_obj_get_child(button, 0), line);
-            lv_obj_remove_flag(button, LV_OBJ_FLAG_HIDDEN);
-        }
+void draw_chat() {
+    list->latest_hash = {};
+    for (size_t i = 0; i < chat_rows; ++i) {
+        lv_obj_add_flag(list->authors[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(list->messages[i], LV_OBJ_FLAG_HIDDEN);
     }
+    if (!shown) return;
+    history::read_chat_page(list->rows[0], shown, [](size_t i, const history::ChatRow& row) {
+        auto* sender = list->authors[i];
+        auto* message = list->messages[i];
+        if (i == 0) list->latest_hash = row.hash;
+        auto text = row.message.text;
+        text.back() = 0;
+        const std::string_view full(text.data());
+        const auto delim = full.find(": ");
+        char author[88];
+        name_to(author, sizeof author, delim == full.npos || delim == 0 ? "Okänd avsändare" : full.substr(0, delim));
+        const auto* payload = delim == full.npos ? full.data() : full.data() + delim + 2;
+        if (std::strcmp(lv_label_get_text(sender), author) != 0) lv_label_set_text(sender, author);
+        if (std::strcmp(lv_label_get_text(message), payload) != 0) lv_label_set_text(message, payload);
+        lv_obj_remove_flag(sender, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(message, LV_OBJ_FLAG_HIDDEN);
+    });
+    lv_obj_scroll_to_y(list->area, 0, LV_ANIM_OFF);
 }
 
-void finish_list(const meshmon::Registry& registry, uint32_t begin, uint32_t end) {
+void draw_packets(const meshmon::Registry& registry) {
+    for (size_t i = 0; i < shown; ++i) {
+        auto& line = (*lines)[i];
+        history::PacketRow row{};
+        line.valid = history::packet(list->rows[i], row);
+        if (!line.valid) continue;
+        local_time(line.time, sizeof line.time, row.utc, "%H:%M:%S");
+        station(line.station, sizeof line.station, registry, row.observer.data(), row.has_observer ? 32 : 0);
+        size_t length = std::strlen(line.station);
+        lv_point_t size{};
+        lv_text_get_size(&size, line.station, &map_text, 0, 0, 146, LV_TEXT_FLAG_EXPAND);
+        while (length && size.x > 146) {
+            do { --length; } while (length && (static_cast<uint8_t>(line.station[length]) & 0xc0) == 0x80);
+            line.station[length] = 0;
+            lv_text_get_size(&size, line.station, &map_text, 0, 0, 146, LV_TEXT_FLAG_EXPAND);
+        }
+        if (row.signal.rssi == meshmon::Signal::unknown) std::strcpy(line.rssi, "–");
+        else std::snprintf(line.rssi, sizeof line.rssi, "%d", int(row.signal.rssi / 10));
+        if (row.signal.snr == meshmon::Signal::unknown) std::strcpy(line.snr, "–");
+        else std::snprintf(line.snr, sizeof line.snr, "%.1f", row.signal.snr / 10.0);
+        line.type = row.type;
+    }
+    lv_obj_invalidate(list->area);
+}
+
+void draw_list(const meshmon::Registry* registry, uint32_t begin, uint32_t end) {
+    enabled(older_button, shown && list->rows[shown - 1] > begin);
+    enabled(newer_button, shown && list->rows[0] + 1 < end);
+    lv_label_set_text_static(body, shown ? "" : history::available() ? "Ingen historik för urvalet" : "SD-kort saknas");
+    if (current == View::Chat) draw_chat();
+    else draw_packets(*registry);
+}
+
+void advance_list(const meshmon::Registry* registry) {
+    const bool chat = current == View::Chat;
+    const auto begin = chat ? history::chat_begin() : history::packet_begin();
+    const auto end = chat ? history::chat_end() : history::packet_end();
+    if (live_page && end != seen_end && !scanning) newest();
+    if (!scanning) return;
+    if (cursor >= begin && cursor < end) {
+        if (chat) {
+            while (found < chat_rows && cursor >= begin && cursor < end) {
+                list->matches[found++] = cursor;
+                if (older) --cursor;
+                else ++cursor;
+            }
+        } else history::scan_packets(cursor, older, filter, events_only, list->matches.data(), page_rows, found);
+    }
+    if (found < (chat ? chat_rows : page_rows) && cursor >= begin && cursor < end) return;
     scanning = false;
     if (!found && !live_page) {
         enabled(older ? older_button : newer_button, false);
         return;
     }
-    rows = matches;
+    list->rows = list->matches;
     shown = found;
-    if (!older) std::reverse(rows.begin(), rows.begin() + shown);
+    if (!older) std::reverse(list->rows.begin(), list->rows.begin() + shown);
     draw_list(registry, begin, end);
 }
 
-void advance_list(const meshmon::Registry& registry) {
-    const bool chat = current == View::Chat;
-    const uint32_t begin = chat ? history::chat_begin() : history::packet_begin();
-    const uint32_t end = chat ? history::chat_end() : history::packet_end();
-    if (live_page && end != seen_end && !scanning) newest();
-    if (!scanning) return;
-    if (cursor >= begin && cursor < end) {
-        if (chat) {
-            while (found < 2 && cursor >= begin && cursor < end) {
-                matches[found++] = cursor;
-                if (older) --cursor;
-                else ++cursor;
-            }
-        } else history::scan_packets(cursor, older, filter, events_only, matches.data(), matches.size(), found);
-    }
-    if (found >= (chat ? 2 : rows.size()) || cursor < begin || cursor >= end) {
-        finish_list(registry, begin, end);
-    }
-}
-
 void reset_content() {
+    const auto index = content ? lv_obj_get_index(content) : 0;
     if (content) lv_obj_delete(content);
     content = lv_obj_create(root);
     lv_obj_remove_style_all(content);
     lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(content, 0, 43);
-    lv_obj_set_size(content, W, 277);
+    lv_obj_remove_flag(content, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(content, W, 320);
+    lv_obj_move_to_index(content, index);
     body = older_button = newer_button = mode_button = nullptr;
-    row_buttons = {};
     charts = {};
 }
 
@@ -333,73 +430,182 @@ void fill_packet_detail(const meshmon::Registry& registry, bool raw) {
 void make_packet_detail(const meshmon::Registry& registry) {
     auto* scroll = lv_obj_create(content);
     lv_obj_remove_style_all(scroll);
-    lv_obj_set_pos(scroll, 12, 5);
-    lv_obj_set_size(scroll, 456, 221);
+    lv_obj_set_pos(scroll, 12, 42);
+    lv_obj_set_size(scroll, 456, 228);
     lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
     body = label_at(scroll, "", 0, 0, 450);
-    control(content, "Tillbaka", 12, 232, 111, [](lv_event_t*) { target = page == Content::Raw ? Content::Detail : Content::List; });
-    if (page == Content::Detail) control(content, "Hexdata", 364, 232, 104, [](lv_event_t*) { target = Content::Raw; });
+    control(content, "Tillbaka", 12, 278, 111, [](lv_event_t*) { target = page == Content::Raw ? Content::Detail : Content::List; });
+    if (page == Content::Detail) control(content, "Hexdata", 364, 278, 104, [](lv_event_t*) { target = Content::Raw; });
     fill_packet_detail(registry, page == Content::Raw);
 }
 
-void bar_chart(lv_event_t* event) {
-    if (!chart_stats) return;
-    auto* object = lv_event_get_target_obj(event);
-    auto* layer = lv_event_get_layer(event);
-    lv_area_t plot;
-    lv_obj_get_coords(object, &plot);
-    const bool day = lv_event_get_user_data(event) != nullptr;
-    const auto hour_values = chart_stats->hour.ordered();
-    const auto day_values = chart_stats->day.ordered();
-    const uint32_t* values = day ? day_values.data() : hour_values.data();
-    const auto count = day ? day_values.size() : hour_values.size();
-    const auto peak = std::max<uint32_t>(1, *std::max_element(values, values + count));
-    lv_draw_rect_dsc_t draw;
-    lv_draw_rect_dsc_init(&draw);
-    draw.bg_color = lv_color_hex(view_settings::dark() ? 0xff9500 : 0xe65c00);
-    const int span = lv_area_get_width(&plot) / int(count);
+template<size_t N, uint32_t Seconds>
+struct Buckets {
+    static constexpr uint32_t step = Seconds;
+    std::array<uint32_t, N> counts{};
+    uint32_t first = 0;
+    void advance(uint32_t utc) {
+        const auto start = utc / step - (N - 1);
+        const auto shift = start - first;
+        if (shift >= N) counts = {};
+        else if (shift) {
+            std::move(counts.begin() + shift, counts.end(), counts.begin());
+            std::fill(counts.end() - shift, counts.end(), 0);
+        }
+        first = start;
+    }
+    void add(uint32_t utc) {
+        const auto index = utc / step - first;
+        if (index < N) ++counts[index];
+    }
+};
+
+struct Activity {
+    Buckets<12, 300> hour;
+    Buckets<24, 3600> day;
+    uint32_t past = 0, tail = 0, snapshot = 0, oldest = 0, begin = 0, time = 0;
+    bool broken = false, older_than_view = false;
+
+    bool loading() const { return past >= begin && past < snapshot; }
+    void read(uint32_t utc) {
+        if (!utc) return;
+        const auto start = history::packet_begin(), end = history::packet_end();
+        if (!time || utc < time) {
+            *this = {};
+            past = end - 1;
+            tail = snapshot = end;
+        }
+        if (begin != start) {
+            if (begin && ((past >= begin && past < start) || tail < start)) broken = true;
+            begin = start;
+            if (history::packet_log_rotated()) {
+                history::PacketRow row{};
+                oldest = history::packet(begin, row) && row.utc ? row.utc : UINT32_MAX;
+            }
+        }
+        time = utc;
+        hour.advance(utc);
+        day.advance(utc);
+        const auto add = [](uint32_t seconds, void* context) {
+            auto& activity = *static_cast<Activity*>(context);
+            activity.hour.add(seconds);
+            activity.day.add(seconds);
+            return true;
+        };
+        tail = std::max(tail, begin);
+        if (tail < end) broken |= !history::scan_events(tail, false, begin, end, add, this);
+        if (loading()) {
+            broken |= !history::scan_events(past, true, begin, snapshot, [](uint32_t seconds, void* context) {
+                auto& activity = *static_cast<Activity*>(context);
+                if (seconds / activity.day.step < activity.day.first) {
+                    activity.older_than_view = true;
+                    return false;
+                }
+                activity.hour.add(seconds);
+                activity.day.add(seconds);
+                return true;
+            }, this);
+            if (older_than_view) past = 0;
+        }
+    }
+
+    bool complete(uint32_t slot, uint32_t step) const {
+        return !loading() && !broken && slot * step >= oldest && chart_stats && chart_stats->complete(slot, step);
+    }
+};
+std::unique_ptr<Activity> activity;
+lv_obj_t* graph_legend = nullptr;
+
+template<class Series>
+void plot_buckets(lv_layer_t* layer, lv_area_t box, const Series& series, const char* title) {
+    draw_text(layer, title, {box.x1, box.y1, box.x2, box.y1 + 14}, &map_text);
+    if (!activity->time || !history::available()) {
+        draw_text(layer, history::available() ? "Väntar på synkad klocka" : "SD-historik saknas",
+                  {box.x1, box.y1 + 24, box.x2, box.y1 + 45});
+        return;
+    }
+    const int left = box.x1 + 36, right = box.x2 - 5, top = box.y1 + 18, bottom = box.y2 - 13;
+    const auto count = series.counts.size();
+    const auto peak = *std::max_element(series.counts.begin(), series.counts.end());
+    uint32_t unit = 1;
+    while (peak > 10 * unit) unit *= 10;
+    const uint32_t scale = peak <= 2 * unit ? 2 * unit : peak <= 4 * unit ? 4 * unit : 10 * unit;
+    for (int i = 0; i <= 2; ++i) {
+        const auto y = bottom - (bottom - top) * i / 2;
+        rect(layer, {left, y, right, y}, ui_palette().border);
+        char value[12];
+        std::snprintf(value, sizeof value, "%" PRIu32, i * scale / 2);
+        draw_text(layer, value, {box.x1, y - 5, left - 5, y + 6}, &map_text_10, LV_TEXT_ALIGN_RIGHT);
+    }
+    rect(layer, {left, top, left, bottom}, ui_palette().border);
     for (size_t i = 0; i < count; ++i) {
-        const int x = plot.x1 + int(i) * span;
-        if (!values[i]) continue;
-        const auto h = std::max(1, int(uint64_t(values[i]) * lv_area_get_height(&plot) / peak));
-        const lv_area_t rect{x, plot.y2 - h + 1, x + span - 3, plot.y2};
-        lv_draw_rect(layer, &draw, &rect);
+        const int x = left + 1 + (right - left) * int(i) / int(count);
+        const int next = left + (right - left) * int(i + 1) / int(count);
+        const bool full = activity->complete(series.first + i, series.step);
+        const auto value = series.counts[i];
+        if (value) {
+            const int h = std::max(1, int(value * (bottom - top) / scale));
+            const uint32_t color = full ? (view_settings::dark() ? 0xff9500 : 0xe65c00) : ui_palette().border;
+            rect(layer, {x + 1, bottom - h, next - 1, bottom - 1}, color);
+        } else if (!full) {
+            rect(layer, {x + 3, bottom - 4, next - 3, bottom - 4}, ui_palette().text);
+        }
+    }
+    for (size_t i = 0; i <= count; i += count / 4) {
+        const int x = left + (right - left) * int(i) / int(count);
+        char clock[8];
+        local_time(clock, sizeof clock, (series.first + i) * series.step, "%H:%M");
+        const auto label_x = std::clamp<int32_t>(x - 15, box.x1, box.x2 - 31);
+        rect(layer, {x, bottom, x, bottom + 3}, ui_palette().border);
+        draw_text(layer, clock, {label_x, bottom + 3, label_x + 31, box.y2}, &map_text_10, LV_TEXT_ALIGN_CENTER);
     }
 }
 
-lv_obj_t* hour_caption;
-lv_obj_t* day_caption;
+void bar_chart(lv_event_t* event) {
+    if (!activity) return;
+    lv_area_t box;
+    lv_obj_get_coords(lv_event_get_target_obj(event), &box);
+    auto* layer = lv_event_get_layer(event);
+    if (lv_event_get_user_data(event)) {
+        plot_buckets(layer, box, activity->day, "Senaste 24 timmarna · unika händelser per timme");
+    } else {
+        plot_buckets(layer, box, activity->hour, "Senaste timmen · unika händelser per 5 min");
+    }
+}
 
 void make_stats() {
-    control(content, stats_detail ? "Översikt" : "Typer och noder", 312, 236, 155, [](lv_event_t*) {
+    control(content, stats_detail ? "Översikt" : "Typer och noder", 250, 4, 147, [](lv_event_t*) {
         stats_detail = !stats_detail;
         rebuild_stats = true;
     });
     if (stats_detail) {
         auto* scroll = lv_obj_create(content);
         lv_obj_remove_style_all(scroll);
-        lv_obj_set_pos(scroll, 12, 6);
-        lv_obj_set_size(scroll, 455, 222);
+        lv_obj_set_pos(scroll, 8, 41);
+        lv_obj_set_size(scroll, 464, 271);
         lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
-        body = label_at(scroll, "", 0, 0, 448);
+        body = label_at(scroll, "", 0, 0, 458);
         return;
     }
-    body = label_at(content, "", 12, 6, 455, &map_text);
-    hour_caption = label_at(content, "", 12, 103, 456, &map_text);
-    day_caption = label_at(content, "", 12, 169, 456, &map_text);
+    body = label_at(content, "", 8, 40, 464, &map_text);
+    graph_legend = label_at(content, "", 8, 301, 464, &map_text_10);
+    if (!activity) {
+        lv_label_set_text_static(graph_legend, "Otillräckligt arbetsminne för diagrammen");
+        return;
+    }
     for (size_t i = 0; i < charts.size(); ++i) {
         auto* plot = lv_obj_create(content);
         lv_obj_remove_style_all(plot);
         lv_obj_remove_flag(plot, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_pos(plot, 13, 119 + i * 66);
-        lv_obj_set_size(plot, 452, 44);
+        lv_obj_set_pos(plot, 8, 113 + i * 94);
+        lv_obj_set_size(plot, 464, 91);
         lv_obj_add_event_cb(plot, bar_chart, LV_EVENT_DRAW_MAIN, reinterpret_cast<void*>(i));
         charts[i] = plot;
     }
 }
 
 void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summary,
-                  const meshmon::TrafficStats& traffic, live::Status status, uint32_t presentation_drops, uint32_t seconds) {
+                  const meshmon::TrafficStats& traffic, live::Status status, uint32_t presentation_drops) {
     size_t observed = 0;
     std::array<const meshmon::Node*, 4> top{};
     for (const auto& entry : registry.nodes()) {
@@ -424,14 +630,12 @@ void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summ
              observed, status.reports, traffic.events, status.queue_full, status.oversized, status.malformed,
              status.interrupted, status.filtered, traffic.rejected, history::failures(), traffic.route_claim_drops,
              traffic.route_delivered_drops, traffic.frame_capacity_drops, presentation_drops, traffic.event_evictions);
-        summary.hour.advance(seconds);
-        summary.day.advance(seconds);
-        const auto hour = summary.hour.ordered();
-        const auto day = summary.day.ordered();
-        lv_label_set_text_fmt(hour_caption, "Senaste timmen · 5 min/stapel · %" PRIu32, std::accumulate(hour.begin(), hour.end(), uint32_t{}));
-        lv_label_set_text_fmt(day_caption, "Senaste dygnet · 1 h/stapel · %" PRIu32, std::accumulate(day.begin(), day.end(), uint32_t{}));
         chart_stats = &summary;
-        for (auto* chart : charts) lv_obj_invalidate(chart);
+        if (activity) {
+            lv_label_set_text_static(graph_legend, activity->loading() ? "Läser SD-historik ..."
+                : "Grå = ofullständigt intervall  ·  streck = data saknas  ·  svensk tid");
+            for (auto* chart : charts) lv_obj_invalidate(chart);
+        }
     } else {
         size_t used = std::snprintf(text, sizeof text, "Händelser per pakettyp\n");
         size_t listed = 0;
@@ -454,18 +658,28 @@ void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summ
 
 void navigation(lv_obj_t* parent, View active, Select select) {
     navigate_to = select;
-    menu_button = control(parent, "Meny", 8, 5, 65, [](lv_event_t* event) {
+    if (active != View::Map) {
+        auto* header = lv_obj_create(parent);
+        lv_obj_remove_style_all(header);
+        lv_obj_remove_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(header, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(header, W, header_h);
+        lv_obj_set_style_bg_color(header, lv_color_hex(ui_palette().pressed), 0);
+        lv_obj_set_style_bg_opa(header, LV_OPA_COVER, 0);
+        lv_obj_move_to_index(header, 0);
+    }
+    auto* menu_button = control(parent, "Meny", rail_x + 2, 4, 68, [](lv_event_t* event) {
         if (menu) { close_menu(); return; }
         auto* button = lv_event_get_target_obj(event);
         menu = lv_obj_create(lv_obj_get_parent(button));
         lv_obj_remove_style_all(menu);
         lv_obj_remove_flag(menu, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(menu, 158, 163);
-        lv_obj_set_pos(menu, 8, 42);
+        lv_obj_set_size(menu, 166, 204);
+        lv_obj_set_pos(menu, W - 170, 39);
         lv_obj_set_style_bg_opa(menu, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(menu, lv_color_hex(ui_palette().panel), 0);
         for (size_t i = 0; i < views.size(); ++i) {
-            auto* item = button_with_label(menu, 148, 34, names[i]);
+            auto* item = button_with_label(menu, 156, 34, names[i]);
             lv_obj_set_pos(item, 5, 5 + i * 40);
             lv_obj_add_event_cb(item, [](lv_event_t* e) {
                 const auto view = views[reinterpret_cast<uintptr_t>(lv_event_get_user_data(e))];
@@ -474,12 +688,8 @@ void navigation(lv_obj_t* parent, View active, Select select) {
             }, LV_EVENT_CLICKED, reinterpret_cast<void*>(i));
         }
     });
-    if (active != View::Map) label_at(parent, names[static_cast<unsigned>(active)], 87, 12, 350);
-}
-
-void restyle_navigation() {
-    close_menu();
-    if (menu_button) style_button(menu_button);
+    lv_obj_set_height(menu_button, 30);
+    if (active != View::Map) label_at(parent, names[static_cast<unsigned>(active)], 8, 9, 142, &lv_font_montserrat_16);
 }
 
 void open(lv_obj_t* parent, View active) {
@@ -488,38 +698,62 @@ void open(lv_obj_t* parent, View active) {
     page = target = Content::List;
     last_update = 0;
     reset_content();
-    if (active == View::Stats) make_stats();
-    else make_list();
+    if (active == View::Stats) {
+        activity.reset(new (std::nothrow) Activity{});
+        make_stats();
+    } else {
+        list.reset(new (std::nothrow) List{});
+        if (active == View::Packets) lines.reset(new (std::nothrow) std::array<PacketLine, page_rows>{});
+        if (list && (active == View::Chat || lines)) make_list();
+        else {
+            list.reset();
+            label_at(content, "Otillräckligt arbetsminne för historiken", 8, 45, 460);
+        }
+    }
 }
 
 void close() {
     close_menu();
-    root = content = body = mode_button = older_button = newer_button = menu_button = nullptr;
-    row_buttons = {};
+    root = content = body = mode_button = older_button = newer_button = nullptr;
+    list.reset();
+    lines.reset();
     charts = {};
     chart_stats = nullptr;
+    activity.reset();
+}
+
+void refresh_latest_chat() {
+    if (!root || current != View::Chat || !list || !live_page ||
+        (!scanning && history::chat_end() == seen_end)) return;
+    newest();
+    advance_list(nullptr);
+    lv_refr_now(nullptr);
+    if (shown) DIAG_LOG("Chat visible hash=%s t_ms=%" PRId64,
+                        meshmon::hash_text(list->latest_hash).c_str(), esp_timer_get_time() / 1000);
 }
 
 void update(int64_t now_ms, const meshmon::Registry& registry, meshmon::MonitorStats& summary,
             const meshmon::TrafficStats& traffic, live::Status status, uint32_t presentation_drops) {
-    if (!root) return;
+    if (!root || (current != View::Stats && !list)) return;
     if (target != page) {
         page = target;
         reset_content();
         if (page == Content::List) {
             make_list(true);
-            draw_list(registry, history::packet_begin(), history::packet_end());
+            draw_list(&registry, history::packet_begin(), history::packet_end());
         } else make_packet_detail(registry);
     }
     if (page != Content::List) return;
     if (current == View::Stats) {
+        const auto utc = std::time(nullptr);
+        if (activity && !stats_detail && utc >= 1577836800 && utc <= UINT32_MAX) activity->read(utc);
         if (rebuild_stats) { rebuild_stats = false; reset_content(); make_stats(); last_update = 0; }
         if (!last_update || now_ms - last_update >= 1000) {
-            update_stats(registry, summary, traffic, status, presentation_drops, now_ms / 1000);
+            update_stats(registry, summary, traffic, status, presentation_drops);
             last_update = now_ms;
         }
     } else if (scanning || !last_update || now_ms - last_update >= 600) {
-        advance_list(registry);
+        advance_list(&registry);
         last_update = now_ms;
     }
 }

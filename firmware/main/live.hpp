@@ -20,6 +20,6 @@ bool tls_ready();
 bool mqtt_online();
 bool ip_address(char* text, size_t capacity);
 Status poll();
-void drain(meshmon::Traffic& traffic);
+bool drain_one(meshmon::Traffic& traffic);
 
 } // namespace live

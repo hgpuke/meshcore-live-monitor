@@ -24,14 +24,21 @@ void start(bool sd_ready);
 bool available();
 uint32_t failures();
 void flush_due(int64_t now_ms, bool force = false);
-void record(const meshmon::Observation& report, const meshmon::Registry& registry, uint32_t event, bool first);
+bool batch_ready();
+void record(const meshmon::Observation& report, const meshmon::Registry& registry,
+            uint32_t event, bool first, int64_t received_ms);
 uint32_t packet_begin();
 uint32_t packet_end();
+bool packet_log_rotated();
 uint32_t chat_begin();
 uint32_t chat_end();
 bool packet(uint32_t seq, PacketRow& row);
-bool chat(uint32_t seq, ChatRow& row);
+using ChatVisitor = void (*)(size_t index, const ChatRow& row);
+void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit);
 // Time-sliced scan. cursor is the next sequence to check.
 void scan_packets(uint32_t& cursor, bool older, int type, bool events_only,
                   uint32_t* matches, size_t capacity, size_t& found);
+using EventVisitor = bool (*)(uint32_t utc, void* context);
+// False means at least one requested SD record could not be read or verified.
+bool scan_events(uint32_t& cursor, bool older, uint32_t from, uint32_t end, EventVisitor visit, void* context);
 }

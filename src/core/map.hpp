@@ -49,7 +49,12 @@ Point web_mercator(Position position);
 
 class Viewport {
 public:
-    static constexpr int width = 480, height = 288;
+    static constexpr int width = 480;
+#ifdef ESP_PLATFORM
+    static constexpr int height = 320;
+#else
+    static constexpr int height = 288;
+#endif
     static constexpr double zoom_step = 1.5, min_scale = 0.046, max_scale = 0.96;
     Viewport() { reset(); }
     void reset();
