@@ -565,6 +565,8 @@ void render_traffic(int64_t now, live::Status status) {
                  " visual_rejections=%" PRIu32 " sd_errors=%" PRIu32 " main_stack_unused_min=%u B",
                  stats.frame_capacity_drops, stats.event_evictions, traffic_view.capacity_drops(), history::failures(),
                  unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+        DIAG_LOG("Visual capacity: trace_rejections=%" PRIu32 " animation_rejections=%" PRIu32,
+                 traffic_view.trace_rejections(), traffic_view.animation_rejections());
         DIAG_LOG("Route excluded: hop_limit=%" PRIu64 " unknown_endpoint=%" PRIu64 " missing_position=%" PRIu64,
                  stats.hop_capacity_drops, stats.route_unknown_endpoint, stats.route_missing_position);
         memory("live traffic", true);
@@ -657,8 +659,30 @@ void create_main_root() {
     lv_obj_set_style_bg_color(main_root, lv_color_hex(ui_palette().panel), 0);
 }
 
+bool prepare_overlay(const char* stage) {
+    memory(stage);
+    if (active_view == View::Map && details.data() &&
+        (heap_caps_get_free_size(internal) < 14 * 1024 || heap_caps_get_largest_free_block(internal) < 4096)) {
+        // Keep the viewport, and make the optional detail cache available to LVGL.
+        // Re-select the detail sheet after the overlay closes.
+        detail_restore_at = esp_timer_get_time() + 8'000'000;
+        place_label_count = 0;
+        details.release();
+        project_map();
+        update_map_display(map_credit());
+        navigation_started_us = esp_timer_get_time();
+        traffic_view.navigate(view);
+        memory("detail released for overlay");
+    }
+    if (heap_caps_get_free_size(internal) >= 6 * 1024 && heap_caps_get_largest_free_block(internal) >= 2048) return true;
+    ESP_LOGW(tag, "%s: insufficient heap for overlay, free=%zu largest=%zu", stage,
+             heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
+    return false;
+}
+
 void add_main_navigation() {
-    monitor_ui::navigation(main_root, active_view, [](View next) { requested_main = next; });
+    monitor_ui::navigation(main_root, active_view, [](View next) { requested_main = next; },
+                           [] { return prepare_overlay("before menu"); });
 }
 
 void show(const char* map_status, bool first = true) {
@@ -770,10 +794,7 @@ void style_popup() {
 
 bool create_popup(const char* title, int panel_height) {
     if (popup || maintenance_panel) return false;
-    if (heap_caps_get_free_size(internal) < 16 * 1024 || heap_caps_get_largest_free_block(internal) < 2048) {
-        ESP_LOGW(tag, "Insufficient heap for map panel");
-        return false;
-    }
+    if (!prepare_overlay("before node panel")) return false;
     popup = lv_obj_create(lv_screen_active());
     lv_obj_remove_style_all(popup);
     lv_obj_remove_flag(popup, LV_OBJ_FLAG_SCROLLABLE);
@@ -1067,7 +1088,7 @@ void refresh_nodes_if_due() {
 }
 
 void restore_detail_map() {
-    if (!detail_restore_at || traffic_view.navigating() ||
+    if (!detail_restore_at || popup || monitor_ui::menu_open() || traffic_view.navigating() ||
         (!live::mqtt_online() && esp_timer_get_time() < detail_restore_at)) return;
     detail_restore_at = 0;
     if (!map_ready) return;
@@ -1141,7 +1162,9 @@ extern "C" void app_main() {
                            history::failures() + static_cast<uint32_t>(traffic.stats().rejected));
         if (maintenance_panel) {
             update_maintenance_address();
-            traffic.expire(esp_timer_get_time() / 1000);
+            const auto now = esp_timer_get_time() / 1000;
+            traffic.expire(now);
+            traffic_view.advance(now);
             delay_ms(20);
             continue;
         }

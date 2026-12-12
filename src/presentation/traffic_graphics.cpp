@@ -1,7 +1,11 @@
 #include "traffic_graphics.hpp"
+#include "src/draw/lv_draw_private.h"
+#include "src/draw/sw/lv_draw_sw.h"
+#include "src/draw/sw/blend/lv_draw_sw_blend_private.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace meshmon::graphics {
 namespace {
@@ -30,11 +34,13 @@ bool line_intersects(Point a, Point b, const lv_area_t& area, int margin) {
     return clip_line(a, b, area, margin, first, last);
 }
 
-bool line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width,
-          uint8_t opa, int dash) {
+namespace {
+template<class Submit>
+bool line_parts(const lv_area_t& clip, Point a, Point b, uint32_t color, int width,
+                uint8_t opa, int dash, const Submit& submit) {
     if (opa < 3 || (a.x == b.x && a.y == b.y)) return false;
     double first = 0, last = 1;
-    if (!clip_line(a, b, layer->_clip_area, width + 1, first, last)) return false;
+    if (!clip_line(a, b, clip, width + 1, first, last)) return false;
     if (dash > 0) {
         const double length = std::hypot(b.x - a.x, b.y - a.y);
         const int period = dash + 5;
@@ -44,7 +50,7 @@ bool line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width,
             const auto ease = [&](double distance) {
                 return Point{a.x + (b.x - a.x) * distance / length, a.y + (b.y - a.y) * distance / length};
             };
-            drawn |= line(layer, ease(offset), ease(std::min(offset + dash, length)), color, width, opa);
+            drawn |= line_parts(clip, ease(offset), ease(std::min(offset + dash, length)), color, width, opa, 0, submit);
         }
         return drawn;
     }
@@ -56,29 +62,27 @@ bool line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width,
     dsc.width = width;
     dsc.opa = opa;
     dsc.round_start = dsc.round_end = width > 1;
-    lv_draw_line(layer, &dsc);
+    submit(dsc);
     return true;
 }
 
-void trace_ring(lv_layer_t* layer, Point center, int radius, int width, uint32_t color,
-                uint8_t opacity, bool verified) {
+template<class Submit>
+void trace_ring(Point center, int radius, int width, uint32_t color, bool verified, const Submit& submit) {
     lv_draw_arc_dsc_t dsc;
     lv_draw_arc_dsc_init(&dsc);
     dsc.center = {px(center.x), px(center.y)};
     dsc.radius = radius;
     dsc.width = width;
     dsc.color = lv_color_hex(color);
-    dsc.opa = opacity;
     const int step = verified ? 360 : 90;
     const int sweep = verified ? 360 : 52;
     for (int angle = 0; angle < 360; angle += step) {
         dsc.start_angle = angle;
         dsc.end_angle = angle + sweep;
-        lv_draw_arc(layer, &dsc);
+        submit(dsc);
     }
 }
 
-namespace {
 int ring_radius(Point from, Point to) {
     const auto length = std::hypot(to.x - from.x, to.y - from.y);
     return length <= short_trace_px ? 8 + int(std::ceil(length / 2)) : 0;
@@ -90,21 +94,28 @@ lv_area_t ring_area(Point from, Point to, int radius) {
     return {x - extent, y - extent, x + extent, y + extent};
 }
 
-bool draw_stroke(lv_layer_t* layer, Point from, Point to, const lv_area_t& bounds,
-                 uint32_t color, uint32_t outline, lv_opa_t opacity, bool verified, int radius) {
+template<class Line, class Arc>
+void paint_stroke(const lv_area_t& clip, Point from, Point to, uint32_t color, uint32_t outline,
+                  bool verified, int radius, const Line& line, const Arc& arc) {
     const int width = verified ? 4 : 3;
-    const Point center{(from.x + to.x) / 2, (from.y + to.y) / 2};
-    const bool ring = radius != 0;
-    auto* stroke = lv_draw_layer_create(layer, LV_COLOR_FORMAT_ARGB8888, &bounds);
-    if (!stroke) return false;
-    if (ring) {
-        trace_ring(stroke, center, radius + 1, width + 2, outline, LV_OPA_COVER, verified);
-        trace_ring(stroke, center, radius, width - 1, color, LV_OPA_COVER, verified);
+    if (radius) {
+        const Point center{(from.x + to.x) / 2, (from.y + to.y) / 2};
+        trace_ring(center, radius + 1, width + 2, outline, verified, arc);
+        trace_ring(center, radius, width - 1, color, verified, arc);
     } else {
         const int dash = verified ? 0 : 9;
-        line(stroke, from, to, outline, width + 2, LV_OPA_COVER * 3 / 4, dash);
-        line(stroke, from, to, color, width, LV_OPA_COVER, dash);
+        line_parts(clip, from, to, outline, width + 2, LV_OPA_COVER * 3 / 4, dash, line);
+        line_parts(clip, from, to, color, width, LV_OPA_COVER, dash, line);
     }
+}
+
+bool draw_stroke(lv_layer_t* layer, Point from, Point to, const lv_area_t& bounds,
+                 uint32_t color, uint32_t outline, lv_opa_t opacity, bool verified, int radius) {
+    auto* stroke = lv_draw_layer_create(layer, LV_COLOR_FORMAT_ARGB8888, &bounds);
+    if (!stroke) return false;
+    paint_stroke(bounds, from, to, color, outline, verified, radius,
+                 [&](const lv_draw_line_dsc_t& dsc) { lv_draw_line(stroke, &dsc); },
+                 [&](const lv_draw_arc_dsc_t& dsc) { lv_draw_arc(stroke, &dsc); });
     lv_draw_image_dsc_t dsc;
     lv_draw_image_dsc_init(&dsc);
     dsc.src = stroke;
@@ -112,7 +123,49 @@ bool draw_stroke(lv_layer_t* layer, Point from, Point to, const lv_area_t& bound
     lv_draw_layer(layer, &dsc, &bounds);
     return true;
 }
+
+void blend_stroke_tile(lv_layer_t* layer, Point from, Point to, const lv_area_t& tile,
+                       uint32_t color, uint32_t outline, lv_opa_t opacity, bool verified, int radius) {
+    // The app task is the only caller. An unregistered software layer cannot
+    // join the LVGL dispatch queue or wait for a heap allocation.
+    constexpr auto argb = LV_COLOR_FORMAT_ARGB8888;
+    alignas(LV_DRAW_BUF_ALIGN) static uint8_t storage[trace_scratch_bytes];
+    lv_draw_buf_t buffer;
+    const auto w = lv_area_get_width(&tile), h = lv_area_get_height(&tile);
+    const auto stride = lv_draw_buf_width_to_stride(w, argb);
+    if (lv_draw_buf_init(&buffer, w, h, argb, stride, storage, sizeof storage) != LV_RESULT_OK) return;
+    std::memset(storage, 0, stride * h);
+    lv_layer_t scratch{};
+    scratch.draw_buf = &buffer;
+    scratch.buf_area = tile;
+    scratch.color_format = argb;
+    lv_draw_task_t task{};
+    task.target_layer = &scratch;
+    task.clip_area = tile;
+    task.opa = LV_OPA_COVER;
+    paint_stroke(tile, from, to, color, outline, verified, radius,
+                 [&](const lv_draw_line_dsc_t& dsc) { lv_draw_sw_line(&task, &dsc); },
+                 [&](const lv_draw_arc_dsc_t& dsc) {
+                     const int r = dsc.radius;
+                     const lv_area_t area{dsc.center.x - r, dsc.center.y - r,
+                                          dsc.center.x + r - 1, dsc.center.y + r - 1};
+                     lv_draw_sw_arc(&task, &dsc, &area);
+                 });
+    lv_draw_sw_blend_dsc_t blend{};
+    blend.blend_area = blend.src_area = &tile;
+    blend.src_buf = storage;
+    blend.src_stride = stride;
+    blend.src_color_format = argb;
+    blend.opa = opacity;
+    task.target_layer = layer;
+    lv_draw_sw_blend(&task, &blend);
+}
 } // namespace
+
+bool line(lv_layer_t* layer, Point a, Point b, uint32_t color, int width, uint8_t opa, int dash) {
+    return line_parts(layer->_clip_area, a, b, color, width, opa, dash,
+                      [&](const lv_draw_line_dsc_t& dsc) { lv_draw_line(layer, &dsc); });
+}
 
 bool trace_ring_bounds(Point from, Point to, lv_area_t& bounds) {
     const int radius = ring_radius(from, to);
@@ -148,14 +201,15 @@ bool draw_trace(lv_layer_t* layer, Point from, Point to, uint32_t color, uint32_
     if (bounds.x1 > bounds.x2 || bounds.y1 > bounds.y2) return true;
     if (!tiled) return draw_stroke(layer, from, to, bounds, color, outline, opacity, verified, radius);
 
+    if (!layer->draw_buf || layer->color_format != LV_COLOR_FORMAT_RGB565) return false;
     // Independent tiles have disjoint pixels. Apply opacity to the composited
-    // stroke and casing as on Linux. No child layer exceeds 80 x 16 x 4 bytes.
-    for (int32_t y = bounds.y1; y <= bounds.y2; y += tile_height) {
-        for (int32_t x = bounds.x1; x <= bounds.x2; x += tile_width) {
-            const lv_area_t tile{x, y, std::min(bounds.x2, x + tile_width - 1),
-                                 std::min(bounds.y2, y + tile_height - 1)};
+    // stroke and casing as on Linux.
+    for (int32_t y = bounds.y1; y <= bounds.y2; y += trace_tile_height) {
+        for (int32_t x = bounds.x1; x <= bounds.x2; x += trace_tile_width) {
+            const lv_area_t tile{x, y, std::min(bounds.x2, x + trace_tile_width - 1),
+                                 std::min(bounds.y2, y + trace_tile_height - 1)};
             if (!radius && !line_intersects(from, to, tile, margin)) continue;
-            if (!draw_stroke(layer, from, to, tile, color, outline, opacity, verified, radius)) return false;
+            blend_stroke_tile(layer, from, to, tile, color, outline, opacity, verified, radius);
         }
     }
     return true;

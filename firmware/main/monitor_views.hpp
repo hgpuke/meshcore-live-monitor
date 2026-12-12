@@ -8,7 +8,9 @@
 namespace monitor_ui {
 enum class View { Map, Chat, Packets, Stats, Config };
 using Select = void (*)(View);
-void navigation(lv_obj_t* parent, View active, Select select);
+using PrepareMenu = bool (*)();
+void navigation(lv_obj_t* parent, View active, Select select, PrepareMenu prepare);
+bool menu_open();
 void open(lv_obj_t* parent, View active);
 void close();
 void refresh_latest_chat();

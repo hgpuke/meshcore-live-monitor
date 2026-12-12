@@ -53,6 +53,7 @@ lv_obj_t* newer_button = nullptr;
 lv_obj_t* mode_button = nullptr;
 std::array<lv_obj_t*, 2> charts{};
 Select navigate_to = nullptr;
+PrepareMenu prepare_menu = nullptr;
 const meshmon::MonitorStats* chart_stats = nullptr;
 uint32_t cursor = 0, selected = 0, seen_end = 0;
 size_t found = 0, shown = 0;
@@ -704,8 +705,11 @@ void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summ
 }
 } // namespace
 
-void navigation(lv_obj_t* parent, View active, Select select) {
+bool menu_open() { return menu != nullptr; }
+
+void navigation(lv_obj_t* parent, View active, Select select, PrepareMenu prepare) {
     navigate_to = select;
+    prepare_menu = prepare;
     if (active != View::Map) {
         auto* header = lv_obj_create(parent);
         lv_obj_remove_style_all(header);
@@ -718,6 +722,7 @@ void navigation(lv_obj_t* parent, View active, Select select) {
     }
     auto* menu_button = control(parent, "Meny", rail_x + 2, 4, 68, [](lv_event_t* event) {
         if (menu) { close_menu(); return; }
+        if (!prepare_menu()) return;
         auto* button = lv_event_get_target_obj(event);
         menu = lv_obj_create(lv_obj_get_parent(button));
         lv_obj_remove_style_all(menu);
@@ -735,6 +740,7 @@ void navigation(lv_obj_t* parent, View active, Select select) {
                 navigate_to(view);
             }, LV_EVENT_CLICKED, reinterpret_cast<void*>(i));
         }
+        memory("menu opened");
     });
     lv_obj_set_height(menu_button, 30);
     if (active != View::Map) label_at(parent, names[static_cast<unsigned>(active)], 8, 9, 142, &lv_font_montserrat_16);
