@@ -32,11 +32,19 @@ struct Observation {
     std::string observer;
     Direction direction = Direction::Unknown;
     Signal signal;
+    std::string wire_hex{};
 };
 
+struct WirePath {
+    Route route;
+    uint8_t type, hop_width, hops;
+    size_t path_offset, payload_offset;
+};
+size_t packet_bytes(std::string_view hex, uint8_t* bytes, size_t capacity);
+std::optional<WirePath> wire_path(const uint8_t* bytes, size_t count);
 std::optional<Packet> decode(std::string_view raw);
 std::optional<Observation> packet_report(std::string_view topic, std::string_view payload,
-                                         bool& hash_mismatch);
+                                         bool& hash_mismatch, bool keep_wire = false);
 void registry_report(Registry& registry, std::string_view topic, std::string_view payload);
 std::string hash_text(const PacketHash& hash);
 

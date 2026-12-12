@@ -1,6 +1,7 @@
 #include "core/crypto.hpp"
 #include <openssl/evp.h>
 #include <openssl/sha.h>
+#include <openssl/hmac.h>
 #include <algorithm>
 
 namespace meshmon {
@@ -20,5 +21,20 @@ bool verify_advert(const uint8_t* key, const uint8_t* signature, const uint8_t* 
     EVP_MD_CTX_free(ctx);
     EVP_PKEY_free(pub);
     return valid;
+}
+bool aes128_ecb_decrypt(const uint8_t* key, const uint8_t* cipher, size_t count, uint8_t* plain) {
+    auto* ctx = EVP_CIPHER_CTX_new();
+    int written = 0, tail = 0;
+    const bool ok = ctx && EVP_DecryptInit_ex(ctx, EVP_aes_128_ecb(), nullptr, key, nullptr) == 1 &&
+        EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 && EVP_DecryptUpdate(ctx, plain, &written, cipher, int(count)) == 1 &&
+        EVP_DecryptFinal_ex(ctx, plain + written, &tail) == 1 && size_t(written + tail) == count;
+    EVP_CIPHER_CTX_free(ctx);
+    return ok;
+}
+
+std::array<uint8_t, 2> group_mac(const uint8_t* key, const uint8_t* data, size_t count) {
+    std::array<uint8_t, 32> mac{};
+    HMAC(EVP_sha256(), key, 16, data, count, mac.data(), nullptr);
+    return {mac[0], mac[1]};
 }
 } // namespace meshmon

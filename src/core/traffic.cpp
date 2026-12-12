@@ -10,8 +10,8 @@ bool matches(const Node* node, const std::string& prefix) {
 }
 } // namespace
 
-Traffic::Traffic(Registry& registry, Listener listener, Limits limits, ActivityListener activity)
-    : registry_(registry), listener_(std::move(listener)), activity_(activity), limits_(limits),
+Traffic::Traffic(Registry& registry, Listener listener, Limits limits, ActivityListener activity, ReportListener report)
+    : registry_(registry), listener_(std::move(listener)), activity_(activity), report_(report), limits_(limits),
       registry_revision_(registry.revision()) {}
 
 bool Traffic::PairOrder::operator()(const Pair& a, const Pair& b) const {
@@ -39,7 +39,7 @@ void Traffic::ingest(std::string_view topic, std::string_view payload, int64_t t
     if (payload.size() > 32768 || topic.size() > 256) return;
     if (kind == Topic::Packets) {
         bool mismatch = false;
-        auto observation = packet_report(topic, payload, mismatch);
+        auto observation = packet_report(topic, payload, mismatch, report_ != nullptr);
         if (!observation || observation->packet.hops.size() > limits_.hops) {
             ++stats_.rejected;
             return;
@@ -65,12 +65,17 @@ void Traffic::observe(Observation report, int64_t time_ms) {
         if (sender && sender != observer) activity_(*sender, time_ms, nullptr);
         if (observer) activity_(*observer, time_ms, report.direction == Direction::Rx ? &report.signal : nullptr);
     }
-    Frame frame{std::move(report.packet.hops), report.packet.hop_width, report.direction, observer};
     auto it = std::find_if(events_.rbegin(), events_.rend(), [&](const Event& event) {
         return event.packet.hash == report.packet.hash && event.packet.flood() == report.packet.flood();
     });
-    if (it == events_.rend()) {
-        if (events_.size() == limits_.events) events_.pop_front();
+    const bool first = it == events_.rend();
+    if (report_) report_(report, first ? stats_.events + 1 : it->id, first, time_ms);
+    Frame frame{std::move(report.packet.hops), report.packet.hop_width, report.direction, observer};
+    if (first) {
+        if (events_.size() == limits_.events) {
+            ++stats_.event_evictions;
+            events_.pop_front();
+        }
         events_.push_back({++stats_.events, time_ms_, std::move(report.packet), {std::move(frame)}, {}, {}});
         it = events_.rbegin();
     } else {
@@ -78,9 +83,9 @@ void Traffic::observe(Observation report, int64_t time_ms) {
             return old.observer == observer && old.direction == frame.direction &&
                    old.width == frame.width && old.hops == frame.hops;
         };
-        if (it->frames.size() < limits_.observations &&
-            std::none_of(it->frames.begin(), it->frames.end(), same_frame)) {
-            it->frames.push_back(std::move(frame));
+        if (std::none_of(it->frames.begin(), it->frames.end(), same_frame)) {
+            if (it->frames.size() < limits_.observations) it->frames.push_back(std::move(frame));
+            else ++stats_.frame_capacity_drops;
         }
     }
     if (registry_revision_ != registry_.revision()) refresh_on_registry_change();

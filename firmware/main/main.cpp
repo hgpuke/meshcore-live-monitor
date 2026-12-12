@@ -2,6 +2,9 @@
 #include "live.hpp"
 #include "node_refresh.hpp"
 #include "view_settings.hpp"
+#include "monitor_views.hpp"
+#include "ui_widgets.hpp"
+#include "history.hpp"
 #include "memory.hpp"
 #include "traffic_view.hpp"
 #include "touch.hpp"
@@ -38,6 +41,11 @@
 extern "C" const lv_font_t map_text, map_text_10, map_text_14;
 
 namespace {
+using monitor_ui::ui_palette;
+using monitor_ui::View;
+using monitor_ui::style_button;
+using monitor_ui::button_with_label;
+using monitor_ui::View;
 constexpr char sd_root[] = "/sdcard";
 
 constexpr int width = meshmon::Viewport::width, height = 320, draw_rows = 16;
@@ -70,10 +78,16 @@ int64_t detail_restore_at = 0;
 constexpr size_t node_limit = 144;
 meshmon::Registry registry{node_limit};
 TrafficView traffic_view;
+meshmon::MonitorStats summary;
 void record_activity(const meshmon::Node& node, int64_t time_ms, const meshmon::Signal* signal);
+void record_report(const meshmon::Observation& report, uint64_t event, bool first, int64_t time_ms) {
+    registry.count_report(report.observer);
+    if (first) summary.event(report.packet.type, static_cast<uint32_t>(time_ms / 1000));
+    history::record(report, registry, static_cast<uint32_t>(event), first);
+}
 meshmon::Traffic traffic{registry, [](const meshmon::Link& link) {
     traffic_view.on_link(link, view, esp_timer_get_time() / 1000);
-}, {6, 4, 12, 16}, record_activity};
+}, {6, 4, 12, 16}, record_activity, record_report};
 
 struct Marker {
     const meshmon::Node* node;
@@ -103,6 +117,8 @@ struct RenderTiming {
     }
 };
 RenderTiming measured;
+View active_view = View::Map, requested_main = View::Map;
+lv_obj_t* main_root;
 lv_obj_t* events_label;
 lv_obj_t* wifi_label;
 lv_obj_t* mqtt_label;
@@ -124,13 +140,6 @@ lv_obj_t* theme_label = nullptr;
 const Marker* selected_marker = nullptr;
 meshmon::Point tap_point{};
 uint32_t popup_updated_s = 0;
-
-struct UiPalette { uint32_t panel, border, text, label, pressed; };
-const UiPalette& ui_palette() {
-    static constexpr UiPalette light{0xf4f7f8, 0x9babb0, 0x192c35, 0x192c35, 0xd4e5f3};
-    static constexpr UiPalette dark{0x101b25, 0x52636c, 0xf6f9fa, 0xf6f9fa, 0x314d67};
-    return view_settings::dark() ? dark : light;
-}
 
 void delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
@@ -416,34 +425,6 @@ void drag_map(lv_event_t* event) {
     view_pending = true;
 }
 
-void style_button(lv_obj_t* button) {
-    const auto& colors = ui_palette();
-    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(colors.panel), 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(colors.pressed), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(button, 5, 0);
-    lv_obj_set_style_border_width(button, 1, 0);
-    lv_obj_set_style_border_color(button, lv_color_hex(colors.border), 0);
-    lv_obj_set_style_text_color(lv_obj_get_child(button, 0), lv_color_hex(colors.text), 0);
-}
-
-lv_obj_t* button_with_label(lv_obj_t* parent, int w, int h, const char* text, const lv_font_t* font = &map_text_14) {
-    auto* button = lv_button_create(parent);
-    lv_obj_remove_style_all(button);
-    lv_obj_set_size(button, w, h);
-    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
-    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
-    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
-    lv_obj_set_ext_click_area(button, 2);
-    auto* label = lv_label_create(button);
-    lv_label_set_text_static(label, text);
-    lv_obj_set_style_text_font(label, font, 0);
-    lv_obj_center(label);
-    style_button(button);
-    return button;
-}
-
 lv_obj_t* map_button(lv_obj_t* terrain, int row, const char* text) {
     auto* button = button_with_label(terrain, 34, 32, text, &lv_font_montserrat_16);
     lv_obj_set_pos(button, width - 42, 8 + row * 36);
@@ -568,6 +549,10 @@ void render_traffic(int64_t now, live::Status status) {
         DIAG_LOG("Traffic detail: links=%" PRIu64 " route_claim_drops=%" PRIu64 " route_delivered_drops=%" PRIu64
                  " redraws=%" PRIu32 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
                  stats.links, stats.route_claim_drops, stats.route_delivered_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
+        DIAG_LOG("Monitor: frame_rejections=%" PRIu64 " event_evictions=%" PRIu64
+                 " visual_rejections=%" PRIu32 " sd_errors=%" PRIu32 " main_stack_unused_min=%u",
+                 stats.frame_capacity_drops, stats.event_evictions, traffic_view.capacity_drops(), history::failures(),
+                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         memory("live traffic", true);
         batches = sum_us = max_us = map_pixels_sent = 0;
     }
@@ -589,6 +574,7 @@ void project_map() {
     const auto& current = detail ? *detail : map;
     place_label_count = 0;
     constexpr lv_area_t buttons{435, 6, 474, 186};
+    constexpr lv_area_t menu_button{8, 5, 73, 39};
     lv_point_t credit_size{};
     lv_text_get_size(&credit_size, map_credit(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
     const lv_area_t credit{width - 8 - credit_size.x, meshmon::Viewport::height - 18,
@@ -613,7 +599,8 @@ void project_map() {
                 const lv_area_t bounds{anchor.x, anchor.y, anchor.x + size.x - 1, anchor.y + size.y - 1};
                 if (bounds.x1 < 0 || bounds.x2 >= width ||
                     bounds.y1 < 0 || bounds.y2 >= meshmon::Viewport::height ||
-                    label_overlaps(bounds, buttons, 2) || label_overlaps(bounds, credit, 2)) continue;
+                    label_overlaps(bounds, buttons, 2) || label_overlaps(bounds, menu_button, 2) ||
+                    label_overlaps(bounds, credit, 2)) continue;
                 if (std::any_of(place_labels.begin(), end, [&](const PlaceLabel& old) {
                         return label_overlaps(old.area, bounds, 2);
                     })) continue;
@@ -647,9 +634,21 @@ void update_map_display(const char* status) {
     }
 }
 
-void show(const char* map_status) {
-    auto* screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(ui_palette().panel), 0);
+void create_main_root() {
+    main_root = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(main_root);
+    lv_obj_remove_flag(main_root, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(main_root, width, height);
+    lv_obj_set_style_bg_opa(main_root, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(main_root, lv_color_hex(ui_palette().panel), 0);
+}
+
+void add_main_navigation() {
+    monitor_ui::navigation(main_root, active_view, [](View next) { requested_main = next; });
+}
+
+void show(const char* map_status, bool first = true) {
+    auto* screen = main_root;
     auto* terrain = lv_obj_create(screen);
     lv_obj_remove_style_all(terrain);
     lv_obj_set_size(terrain, width, meshmon::Viewport::height);
@@ -702,10 +701,13 @@ void show(const char* map_status) {
     region_label = status_field(8);
     lv_label_set_text_static(region_label, "LPI");
     update_status({"WiFi", "MQTT av", 0, 0}, 0);
-    lv_refr_now(nullptr);
-    ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
-    memory("first frame");
-    log_lcd_clock();
+    add_main_navigation();
+    if (first) {
+        lv_refr_now(nullptr);
+        ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
+        memory("first frame");
+        log_lcd_clock();
+    }
     map_pixels_sent = 0;
 }
 
@@ -717,6 +719,33 @@ void close_popup() {
     popup_updated_s = 0;
     lv_obj_delete(overlay);
     memory("map panel closed");
+}
+
+void switch_main_view() {
+    if (active_view == requested_main) return;
+    close_popup();
+    monitor_ui::close();
+    traffic_view.detach();
+    lv_obj_delete(main_root);
+    if (active_view == View::Map) {
+        // Keep the latest requested viewport, even if a redraw is still in flight.
+        if (view_pending) view = requested_view;
+        view_pending = false;
+        place_label_count = 0;
+        details.release();
+    }
+    active_view = requested_main;
+    create_main_root();
+    if (active_view == View::Map) {
+        if (map_ready) project_map();
+        show(map_ready ? map_credit() : "Could not read lpi.lpm", false);
+        refresh_markers(true);
+        if (map_ready) traffic_view.navigate(view, false); // LVGL invalidates the newly created view.
+    } else {
+        monitor_ui::open(main_root, active_view);
+        add_main_navigation();
+    }
+    memory("main view");
 }
 
 void style_popup() {
@@ -851,11 +880,12 @@ void open_node(meshmon::Point point) {
 void apply_theme() {
     const auto& colors = ui_palette();
     lv_obj_set_style_bg_color(status_bar, lv_color_hex(colors.panel), 0);
-    if (!map_ready) lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(colors.panel), 0);
+    lv_obj_set_style_bg_color(main_root, lv_color_hex(colors.panel), 0);
     for (auto* label : {region_label, wifi_label, mqtt_label, reports_label, events_label, attribution}) {
         lv_obj_set_style_text_color(label, lv_color_hex(colors.text), 0);
     }
     for (auto* button : navigation_controls) if (button) style_button(button);
+    monitor_ui::restyle_navigation();
     style_popup();
     if (map_ready) {
         navigation_started_us = esp_timer_get_time();
@@ -938,6 +968,7 @@ void open_maintenance() {
 
     live::pause_mqtt(true);
     live::drain(traffic);
+    history::flush_due(esp_timer_get_time() / 1000, true);
     memory("MQTT paused for SD");
     server_ready = sd_maintenance::start();
     update_maintenance_address();
@@ -976,6 +1007,7 @@ void refresh_nodes_if_due() {
     if (!sd_ready || maintenance_panel || !live::tls_ready() || esp_timer_get_time() < next_try) return;
     live::pause_mqtt(true);
     live::drain(traffic);
+    history::flush_due(esp_timer_get_time() / 1000, true);
     ESP_LOGI(tag, "CoreScope refresh starting; MQTT paused");
     memory("MQTT paused for HTTPS");
 
@@ -1004,7 +1036,7 @@ void refresh_nodes_if_due() {
         map_ready = load_map();
         if (!map_ready) ESP_LOGW(tag, "Could not restore regional map after HTTPS");
     }
-    if (detail_released || region_released) {
+    if (active_view == View::Map && (detail_released || region_released)) {
         // Give MQTT first use of newly freed contiguous blocks. Keep navigation
         // usable on the regional map even if the broker stays offline.
         if (detail_released && map_ready) detail_restore_at = esp_timer_get_time() + 8'000'000;
@@ -1036,7 +1068,7 @@ extern "C" void app_main() {
     diagnostics::load();
     view_settings::load();
     view = requested_view = view_settings::home();
-    ESP_LOGI(tag, "MeshCore Live Monitor v0.5 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
+    ESP_LOGI(tag, "MeshCore Live Monitor v0.6 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
     memory("boot");
     init_display();
     memory("display");
@@ -1047,6 +1079,8 @@ extern "C" void app_main() {
     sd_ready = sd == ESP_OK;
     init_touch(sd_ready, lcd_bl);
     memory("touch");
+    history::start(sd_ready);
+    create_main_root();
     if (sd != ESP_OK) {
         ESP_LOGE(tag, "SD mount failed: %s", esp_err_to_name(sd));
         memory("SD failed");
@@ -1070,6 +1104,7 @@ extern "C" void app_main() {
 
     live::start();
     while (true) {
+        if (!maintenance_panel) live::drain(traffic);
         lv_timer_handler();
         if (maintenance_requested) {
             maintenance_requested = false;
@@ -1084,15 +1119,24 @@ extern "C" void app_main() {
             delay_ms(20);
             continue;
         }
-        restore_detail_map();
-        apply_navigation();
+        live::drain(traffic);
+        switch_main_view();
+        if (active_view == View::Map) {
+            restore_detail_map();
+            apply_navigation();
+        }
         live::drain(traffic);
         const auto now = esp_timer_get_time() / 1000;
         traffic.expire(now);
         refresh_markers();
-        update_node_popup(static_cast<uint32_t>(now / 1000) + 1);
-        update_status(status, traffic.stats().events);
+        if (active_view == View::Map) {
+            update_node_popup(static_cast<uint32_t>(now / 1000) + 1);
+            update_status(status, traffic.stats().events);
+        } else {
+            monitor_ui::update(now, registry, summary, traffic.stats(), status, traffic_view.capacity_drops());
+        }
         render_traffic(now, status);
+        history::flush_due(now);
         if (traffic_view.navigating() || view_pending) vTaskDelay(1);
         else delay_ms(20);
     }

@@ -75,29 +75,38 @@ std::string observer_key(std::string_view topic, const Json& value) {
 
 } // namespace
 
-std::optional<Packet> decode(std::string_view raw) {
-    if (raw.size() < 6 || raw.size() > 2 * 255 || raw.size() % 2 != 0) return {};
-    std::array<uint8_t, 255> data{};
-    const size_t bytes = raw.size() / 2;
-    for (size_t i = 0; i < bytes; ++i) {
+size_t packet_bytes(std::string_view raw, uint8_t* data, size_t capacity) {
+    if (raw.empty() || raw.size() % 2 || raw.size() / 2 > capacity) return 0;
+    for (size_t i = 0; i < raw.size() / 2; ++i) {
         const int hi = digit(raw[2 * i]), lo = digit(raw[2 * i + 1]);
-        if (hi < 0 || lo < 0) return {};
+        if (hi < 0 || lo < 0) return 0;
         data[i] = static_cast<uint8_t>(hi * 16 + lo);
     }
-    if (data[0] >> 6) return {}; // All supported packet types use wire version 1 (zero on air).
-    Packet result;
-    result.type = (data[0] >> 2) & 15;
-    result.route = static_cast<Route>(data[0] & 3);
-    const size_t path_index = result.route == Route::TransportFlood ||
-                              result.route == Route::TransportDirect ? 5 : 1;
+    return raw.size() / 2;
+}
+
+std::optional<WirePath> wire_path(const uint8_t* data, size_t bytes) {
+    if (bytes < 3 || bytes > 255 || data[0] >> 6) return {};
+    const auto route = static_cast<Route>(data[0] & 3);
+    const size_t path_index = route == Route::TransportFlood || route == Route::TransportDirect ? 5 : 1;
     if (bytes <= path_index) return {};
-    const uint8_t descriptor = data[path_index];
-    result.hop_width = (descriptor >> 6) + 1;
-    const size_t hops = descriptor & 63;
-    const auto path_bytes = hops * result.hop_width;
-    if (result.hop_width > 3 || path_bytes > 64) return {};
-    const size_t payload_start = path_index + 1 + path_bytes;
-    if (payload_start >= bytes || bytes - payload_start > max_payload) return {};
+    const uint8_t width = (data[path_index] >> 6) + 1, hops = data[path_index] & 63;
+    const size_t payload = path_index + 1 + width * hops;
+    if (width > 3 || width * hops > 64 || payload >= bytes || bytes - payload > max_payload) return {};
+    return WirePath{route, uint8_t((data[0] >> 2) & 15), width, hops, path_index + 1, payload};
+}
+
+std::optional<Packet> decode(std::string_view raw) {
+    std::array<uint8_t, 255> data{};
+    const auto bytes = packet_bytes(raw, data.data(), data.size());
+    const auto wire = wire_path(data.data(), bytes);
+    if (!wire) return {};
+    Packet result;
+    result.type = wire->type;
+    result.route = wire->route;
+    result.hop_width = wire->hop_width;
+    const size_t payload_start = wire->payload_offset;
+    const uint8_t descriptor = data[wire->path_offset - 1];
     const auto* payload = data.data() + payload_start;
     const size_t count = bytes - payload_start;
 
@@ -110,8 +119,8 @@ std::optional<Packet> decode(std::string_view raw) {
         to_hash[hash_header++] = descriptor;
         to_hash[hash_header++] = 0;
     } else {
-        for (size_t i = 0; i < hops; ++i) {
-            result.hops.push_back(hex(data.data() + path_index + 1 + i * result.hop_width, result.hop_width));
+        for (size_t i = 0; i < wire->hops; ++i) {
+            result.hops.push_back(hex(data.data() + wire->path_offset + i * result.hop_width, result.hop_width));
         }
     }
     std::copy_n(payload, count, to_hash.begin() + hash_header);
@@ -148,10 +157,13 @@ std::string hash_text(const PacketHash& hash) {
 }
 
 std::optional<Observation> packet_report(std::string_view topic, std::string_view payload,
-                                         bool& hash_mismatch) {
+                                         bool& hash_mismatch, bool keep_wire) {
     hash_mismatch = false;
-    const auto value = Json::parse(payload.begin(), payload.end(), nullptr, false);
-    const auto raw = string_field(value, "raw");
+    auto value = Json::parse(payload.begin(), payload.end(), nullptr, false);
+    if (!value.is_object()) return {};
+    const auto field = value.find("raw");
+    if (field == value.end() || !field->is_string()) return {};
+    auto& raw = field->get_ref<std::string&>();
     auto packet = decode(raw);
     if (!packet) return {};
     auto reported = string_field(value, "hash");
@@ -178,7 +190,7 @@ std::optional<Observation> packet_report(std::string_view topic, std::string_vie
         };
         signal = {metric("RSSI", "rssi", -200, 30), metric("SNR", "snr", -100, 100)};
     }
-    return Observation{std::move(*packet), observer_key(topic, value), observed, signal};
+    return Observation{std::move(*packet), observer_key(topic, value), observed, signal, keep_wire ? std::move(raw) : std::string{}};
 }
 
 void registry_report(Registry& registry, std::string_view topic, std::string_view payload) {

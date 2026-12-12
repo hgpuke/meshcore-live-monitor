@@ -30,12 +30,15 @@ struct TrafficStats {
     uint64_t ambiguous_events = 0;
     uint64_t route_claim_drops = 0;
     uint64_t route_delivered_drops = 0;
+    uint64_t frame_capacity_drops = 0;
+    uint64_t event_evictions = 0;
 };
 
 class Traffic {
 public:
     using Listener = std::function<void(const Link&)>;
     using ActivityListener = void (*)(const Node&, int64_t, const Signal*);
+    using ReportListener = void (*)(const Observation&, uint64_t event, bool first, int64_t time_ms);
     static constexpr int64_t event_window_ms = 20000;
     static constexpr size_t event_limit = 24;
     static constexpr size_t observation_limit = 16;
@@ -46,7 +49,8 @@ public:
     };
 
     Traffic(Registry& registry, Listener listener,
-            Limits limits = {event_limit, observation_limit, link_limit, 255}, ActivityListener activity = nullptr);
+            Limits limits = {event_limit, observation_limit, link_limit, 255}, ActivityListener activity = nullptr,
+            ReportListener report = nullptr);
     void ingest(std::string_view topic, std::string_view payload, int64_t time_ms);
     void observe(Observation report, int64_t time_ms);
     void expire(int64_t time_ms);
@@ -84,6 +88,7 @@ private:
     Registry& registry_;
     Listener listener_;
     ActivityListener activity_;
+    ReportListener report_;
     const Limits limits_;
     std::deque<Event> events_;
     TrafficStats stats_;

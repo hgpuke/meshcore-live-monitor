@@ -26,6 +26,7 @@ struct Node {
     Role role = Role::Unknown;
     std::optional<Position> location;
     uint32_t advert_time = 0;
+    uint32_t observed_reports = 0;
 };
 
 enum class Match { Unknown, Unique, Ambiguous };
@@ -54,6 +55,7 @@ public:
     size_t limit() const { return limit_; }
     bool overflowed() const { return overflow_; }
     void mark_overflow();
+    void count_report(std::string_view observer);
 
 private:
     void rebuild_prefixes();

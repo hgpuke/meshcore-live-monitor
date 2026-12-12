@@ -8,8 +8,10 @@
 class TrafficView {
 public:
     void attach(lv_obj_t* object);
+    void detach();
+    uint32_t capacity_drops() const { return capacity_drops_; }
     void on_link(const meshmon::Link& link, const meshmon::Viewport& view, int64_t now);
-    void navigate(const meshmon::Viewport& view);
+    void navigate(const meshmon::Viewport& view, bool redraw = true);
     bool navigating() const { return nav_cursor_ < cols * rows; }
     void damage_marker(meshmon::Point point);
     bool advance(int64_t now);
@@ -46,4 +48,5 @@ private:
     int64_t now_ = 0;
     size_t cursor_ = 0;
     size_t nav_cursor_ = cols * rows;
+    uint32_t capacity_drops_ = 0;
 };

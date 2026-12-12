@@ -26,7 +26,7 @@ if(NOT MESHMON_JSON_INCLUDE)
     endif()
 endif()
 
-add_library(meshmon_core src/core/registry.cpp src/core/packet.cpp src/core/traffic.cpp src/core/map.cpp)
+add_library(meshmon_core src/core/registry.cpp src/core/packet.cpp src/core/public_chat.cpp src/core/traffic.cpp src/core/map.cpp)
 target_include_directories(meshmon_core PUBLIC src)
 target_include_directories(meshmon_core SYSTEM PRIVATE "${MESHMON_JSON_INCLUDE}")
 target_compile_options(meshmon_core PRIVATE -Wall -Wextra -Wpedantic)

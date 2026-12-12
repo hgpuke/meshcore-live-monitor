@@ -54,7 +54,7 @@ struct Message {
     int64_t time_ms;
 };
 std::array<Message, queue_size> messages;
-// The MQTT task publishes complete slots, and the LVGL task releases them after ingest.
+// The MQTT task publishes complete slots, and the app releases each slot before decoding it.
 std::atomic<uint32_t> written{0}, read{0};
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
@@ -142,9 +142,22 @@ void receive(const esp_mqtt_event_t& event) {
         if (event.total_data_len > int(message.payload.size())) {
             ++oversized;
         } else {
-            // Bound backpressure during a retained-status burst. Pausing MQTT can
-            // stop the wait immediately, and the established four slots stay fixed.
-            const auto deadline = esp_timer_get_time() + 200'000;
+            if (topic == meshmon::Topic::Status && event.data && event.data_len == event.total_data_len) {
+                const auto oldest = read.load(std::memory_order_acquire);
+                for (auto slot = index; slot != oldest;) {
+                    const auto& queued = messages[--slot % queue_size];
+                    if (queued.topic_size != size_t(event.topic_len) ||
+                        std::memcmp(queued.topic.data(), event.topic, queued.topic_size) != 0) continue;
+                    if (queued.payload_size == size_t(event.data_len) &&
+                        std::memcmp(queued.payload.data(), event.data, queued.payload_size) == 0) {
+                        ++filtered;
+                        return;
+                    }
+                    break;
+                }
+            }
+            // Yield while the app is busy with an SD read or display update.
+            const auto deadline = esp_timer_get_time() + 400'000;
             while (index - read.load(std::memory_order_acquire) >= queue_size && !stopping &&
                    esp_timer_get_time() < deadline) vTaskDelay(1);
             if (stopping) ++interrupted;
@@ -398,10 +411,10 @@ void drain(meshmon::Traffic& traffic) {
     auto index = read.load(std::memory_order_relaxed);
     const auto end = written.load(std::memory_order_acquire);
     while (index != end) {
-        const auto& message = messages[index % queue_size];
+        const auto message = messages[index % queue_size];
+        read.store(++index, std::memory_order_release);
         traffic.ingest({message.topic.data(), message.topic_size},
                        {message.payload.data(), message.payload_size}, message.time_ms);
-        read.store(++index, std::memory_order_release);
     }
 }
 

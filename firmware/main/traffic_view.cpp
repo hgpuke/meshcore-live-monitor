@@ -62,6 +62,12 @@ void TrafficView::attach(lv_obj_t* object) {
              traces_.size(), trails_.size(), sizeof(Stroke));
 }
 
+void TrafficView::detach() {
+    object_ = nullptr;
+    dirty_.reset();
+    nav_cursor_ = cols * rows;
+}
+
 void TrafficView::damage(const lv_area_t& area) {
     if (!object_) return;
     for (size_t i = 0; i < dirty_.size(); ++i) {
@@ -81,7 +87,7 @@ void TrafficView::damage(const Stroke& stroke, bool trace) {
     }
 }
 
-void TrafficView::navigate(const Viewport& view) {
+void TrafficView::navigate(const Viewport& view, bool redraw) {
     const auto project = [&](auto& strokes) {
         for (auto& stroke : strokes) {
             if (!stroke.from) continue;
@@ -92,13 +98,12 @@ void TrafficView::navigate(const Viewport& view) {
     project(traces_);
     project(trails_);
     dirty_.reset();
-    nav_cursor_ = 0;
+    nav_cursor_ = redraw ? 0 : cols * rows;
 }
 
 void TrafficView::damage_marker(Point point) { damage(point_area(point, 5)); }
 
 void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
-    if (!object_) return;
     const auto directed = [&](const Stroke& stroke) { return stroke.from == link.from && stroke.to == link.to; };
     const auto same = [&](const Stroke& stroke) { return stroke.event == link.event && directed(stroke); };
     auto trace = std::find_if(traces_.begin(), traces_.end(), [&](const Stroke& stroke) {
@@ -134,6 +139,7 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
                 });
             }
             if (trace == traces_.end()) {
+                ++capacity_drops_;
                 ESP_LOGW(tag, "Trace rejected: %zu slots busy, event=%llu",
                          traces_.size(), static_cast<unsigned long long>(link.event));
             } else {
@@ -156,6 +162,7 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
         if (trail == trails_.end()) {
             ESP_LOGW(tag, "Animation rejected: %zu slots busy, event=%llu",
                      trails_.size(), static_cast<unsigned long long>(link.event));
+            ++capacity_drops_;
         } else {
             damage(*trail, false);
             *trail = stroke;
@@ -168,7 +175,10 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
 }
 
 bool TrafficView::advance(int64_t now) {
-    if (!object_) return false;
+    if (!object_) {
+        now_ = now;
+        return false;
+    }
     for (auto& trace : traces_) {
         if (!trace.from) continue;
         const bool expired = now - trace.start >= trace_lifetime_ms;

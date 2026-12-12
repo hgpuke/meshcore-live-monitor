@@ -135,6 +135,11 @@ bool Registry::update(Node incoming, bool fill_missing) {
     return changed;
 }
 
+void Registry::count_report(std::string_view observer) {
+    const auto node = nodes_.find(observer);
+    if (node != nodes_.end() && node->second.observed_reports != UINT32_MAX) ++node->second.observed_reports;
+}
+
 const Node* Registry::get(std::string_view key) const {
     auto it = nodes_.find(key);
     return it == nodes_.end() ? nullptr : &it->second;
