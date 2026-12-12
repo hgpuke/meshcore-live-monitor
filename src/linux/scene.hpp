@@ -12,7 +12,7 @@ namespace meshmon {
 
 class Scene {
 public:
-    Scene(const Registry& registry, const MapData& map);
+    Scene(const Registry& registry, const MapData& map, std::string map_path = {});
     ~Scene();
     void on_link(const Link& link, int64_t now_ms);
     void frame(int64_t now_ms, SourceState state, bool live, const TrafficStats& stats);
@@ -41,9 +41,12 @@ private:
     Point point(MapPoint point) const;
     void draw_map(lv_layer_t* layer);
     void draw_status(lv_layer_t* layer) const;
+    void project_urban();
 
     const Registry& registry_;
     const MapData& map_;
+    const std::string map_path_;
+    UrbanMap urban_;
     const Node* selected_ = nullptr;
     Viewport view_;
     std::deque<Trail> paths_;

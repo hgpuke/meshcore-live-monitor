@@ -112,3 +112,38 @@ licensbeslut och säker export från `.git-local`. Stäm av CoreScope-tjänsten
 med Meshat. Det publika SD-paketet skapar nodcachen vid första synkning.
 Vänta på godkänt långtidstest och första installation av kandidaten före
 betatagg och GitHub-publicering.
+
+## Tätortslager inför 1.0 Beta
+
+Provpaketet i `build-urban-maps/ostergotland/` behåller befintlig kartgeometri
+och lägger till SCB:s gränser och geografiskt förankrade namn för 100 av 100
+tätorter i regionkartan och på alla tre detaljnivåer. Förenklingen anpassas
+per nivå. Ytor under ungefär 16 projicerade pixlar² eller 3 px tvärmått visas
+som fyllda cirklar. Tätortsnamn fästs vid en punkt inne i SCB-polygonen och
+döljs vid kollisioner. Kartkrediten omfattar SCB. [SCB:s tätortsdata](https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/statistiska-tatorter/)
+
+LPM2 har ett valfritt `URB1`-tillägg efter ortnamnen. Manifest, filnamn,
+kontrollsummor och SD-uppladdning använder samma format som förut. Den nya
+firmwaren läser även äldre kartor. Flasha den innan provpaketet laddas upp
+som en katalog i SD-underhållet. En aktiv regionkarta med tätortslager går
+före ett äldre blad i SD-roten. Provpaketet är 7 521 173 B uppackat och kan
+återskapas med:
+
+```sh
+python3 tools/make_region_maps.py --scb /sökväg/till/SCB-2025.gpkg \
+  --urban-from sdcard/ostergotland --output build-urban-maps/ostergotland
+idf.py -C firmware -B "$PWD/build-fnk0114s-urban" -p /dev/ttyUSB0 flash monitor
+```
+
+ESP32 strömmar trianglar för aktuellt utsnitt vid navigering och sparar
+sammanslagna pixelsegment till remsrenderingen. Segmentcachen använder högst
+6 KiB, med cirka 512 B för cachens objekt inklusive cirklar och cirka
+2,7 KiB för tillkommande namn i regionkartan. Vid låg heap ritas berörda
+ytor som cirklar och en varning loggas. Värdprovet med 5 995 utsnitt nådde
+5 900 B segmentdata utan kapacitetsavslag. Firmware och Linux byggde, de
+fyra befintliga testerna passerade och Replay med ny karta gav 127 rapporter,
+26 händelser och 83 länkar.
+
+Kontrollera färger och förankring, särskilt vid kust, och jämför
+`projection_us`, `geometry_us` och heap i diagnostiken på FNK0114S.
+Publiceringspaketet i `dist/v1.0-beta/` väntar på godkännandet.

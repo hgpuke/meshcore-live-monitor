@@ -64,6 +64,8 @@ volatile uint32_t lcd_clock_reg;
 meshmon::MapData map;
 StripMap strip_map;
 DetailMaps details;
+meshmon::UrbanMap urban_map;
+char regional_map_path[64]{};
 struct PlaceLabel {
     const std::string* name;
     lv_area_t area;
@@ -323,8 +325,13 @@ bool load_map() {
     if (const auto slot = map_library::active_slot()) {
         std::snprintf(packaged, sizeof packaged, "/sdcard/maps/%c/%s", slot, map_library::regional);
     }
-    for (const auto* path : {sd_maintenance::maps_regional_map, sd_maintenance::regional_map, static_cast<const char*>(packaged)}) {
-        if (!*path) continue;
+    // Let an active settlement package update the overview even on cards
+    // that still have a legacy regional map at the root.
+    const char* paths[]{packaged, sd_maintenance::maps_regional_map, sd_maintenance::regional_map, packaged};
+    bool tried_packaged_urban = false;
+    for (size_t i = 0; i < std::size(paths); ++i) {
+        const auto* path = paths[i];
+        if (!*path || (i == 3 && tried_packaged_urban)) continue;
         try {
             sd_maintenance::recover_map(path);
             std::ifstream file(path, std::ios::binary);
@@ -333,6 +340,10 @@ bool load_map() {
             if (!meshmon::MapData::validate(file, size)) {
                 ESP_LOGW(tag, "Invalid regional map: %s", path);
                 continue;
+            }
+            if (i == 0) {
+                if (!size.urban_offset) continue;
+                tried_packaged_urban = true;
             }
             if (!sd_maintenance::map_fits(size)) {
                 ESP_LOGW(tag, "Insufficient heap for regional map: %s", path);
@@ -353,6 +364,8 @@ bool load_map() {
             }
             map = std::move(next_map);
             strip_map = std::move(next_strip);
+            urban_map.release();
+            std::snprintf(regional_map_path, sizeof regional_map_path, "%s", path);
             ESP_LOGI(tag, "Loaded %s: %zu places", path, map.places.size());
             return true;
         } catch (const std::bad_alloc&) {
@@ -575,7 +588,10 @@ void render_traffic(int64_t now, live::Status status) {
 }
 
 const char* map_credit() {
-    return details.data() ? "© OpenStreetMap contributors" : "Made with Natural Earth";
+    if (const auto* detail = details.data()) {
+        return detail->urban_offset ? "© OpenStreetMap contributors · SCB" : "© OpenStreetMap contributors";
+    }
+    return map.urban_offset ? "Made with Natural Earth · SCB" : "Made with Natural Earth";
 }
 
 bool label_overlaps(const lv_area_t& a, const lv_area_t& b, int pad = 0) {
@@ -584,10 +600,33 @@ bool label_overlaps(const lv_area_t& a, const lv_area_t& b, int pad = 0) {
 }
 
 void project_map() {
+    // Give tile selection the first opportunity to use the available heap.
+    if (!urban_map.covers(view)) urban_map.release();
     if (!detail_restore_at) details.select(view);
     const auto* detail = details.data();
     if (!detail) strip_map.project(view);
     const auto& current = detail ? *detail : map;
+    const size_t existing = urban_map.runs().capacity() * sizeof(meshmon::UrbanMap::Run);
+    const size_t free = heap_caps_get_free_size(internal) + existing;
+    const size_t largest = heap_caps_get_largest_free_block(internal);
+    constexpr size_t reserve = 16 * 1024, budget = 6 * 1024;
+    const auto available = std::min({budget, free > reserve ? free - reserve : 0,
+                                     std::max(existing, largest > 512 ? largest - 512 : 0)});
+    const bool formerly_reduced = urban_map.reduced();
+    try {
+        if (!urban_map.project(detail ? details.path() : regional_map_path, current, view,
+                               available / sizeof(meshmon::UrbanMap::Run))) {
+            urban_map.release();
+            ESP_LOGW(tag, "Settlement layer could not be read");
+        }
+    } catch (const std::bad_alloc&) {
+        urban_map.release();
+        ESP_LOGW(tag, "Settlement layer allocation failed");
+    }
+    if (urban_map.reduced() && !formerly_reduced) ESP_LOGW(tag, "Settlement layer limited by heap or run budget");
+    if (current.urban_offset) DIAG_LOG("Settlement layer: %zu runs, %zu dots, cache=%zu B",
+                                     urban_map.runs().size(), urban_map.dot_count(),
+                                     urban_map.runs().capacity() * sizeof(meshmon::UrbanMap::Run));
     place_label_count = 0;
     constexpr lv_area_t buttons{435, 41, 474, 149};
     constexpr lv_area_t menu_button{403, 2, 478, 38};
@@ -609,8 +648,11 @@ void project_map() {
             }
             lv_point_t size{};
             lv_text_get_size(&size, place.name.c_str(), font, 0, 0, width, LV_TEXT_FLAG_EXPAND);
-            const lv_point_t offsets[] = {{x + 4, y - 8}, {x - size.x - 4, y - 8},
-                                          {x - size.x / 2, y + 5}, {x - size.x / 2, y - size.y - 5}};
+            const std::array offsets = place.urban
+                ? std::array{lv_point_t{x - size.x / 2, y + 4}, lv_point_t{x - size.x / 2, y - size.y - 4},
+                             lv_point_t{x + 4, y - size.y / 2}, lv_point_t{x - size.x - 4, y - size.y / 2}}
+                : std::array{lv_point_t{x + 4, y - 8}, lv_point_t{x - size.x - 4, y - 8},
+                             lv_point_t{x - size.x / 2, y + 5}, lv_point_t{x - size.x / 2, y - size.y - 5}};
             for (const auto anchor : offsets) {
                 const lv_area_t bounds{anchor.x, anchor.y, anchor.x + size.x - 1, anchor.y + size.y - 1};
                 if (bounds.x1 < 0 || bounds.x2 >= width ||
@@ -703,7 +745,8 @@ void show(const char* map_status, bool first = true) {
         auto* layer = lv_event_get_layer(event);
         const auto geometry_start = esp_timer_get_time();
         const bool dark = view_settings::dark();
-        (details.data() ? details.raster() : strip_map).draw(layer, dark ? meshmon::dark_base_map : meshmon::light_base_map);
+        (details.data() ? details.raster() : strip_map).draw(layer, dark ? meshmon::dark_base_map : meshmon::light_base_map,
+                                                            urban_map);
         measured.geometry_us += esp_timer_get_time() - geometry_start;
         traffic_view.draw_links(layer, dark);
         for (size_t i = 0; i < markers_used; ++i) {
@@ -764,6 +807,7 @@ void switch_main_view() {
         view_pending = false;
         place_label_count = 0;
         details.release();
+        urban_map.release();
     }
     active_view = requested_main;
     create_main_root();
@@ -1016,6 +1060,7 @@ void close_maintenance() {
     server_ready = false;
     if (changed || !map_ready) {
         details.read_manifest();
+        urban_map.release();
         if (load_map()) {
             map_ready = true;
         } else {
@@ -1054,6 +1099,7 @@ void refresh_nodes_if_due() {
     if (details.data() && needs_heap()) {
         place_label_count = 0;
         details.release();
+        urban_map.release();
         detail_released = true;
         memory("detail released for HTTPS");
     }
@@ -1061,6 +1107,7 @@ void refresh_nodes_if_due() {
         place_label_count = 0;
         map = {};
         strip_map = {};
+        urban_map.release();
         region_released = true;
         memory("regional map released for HTTPS");
     }

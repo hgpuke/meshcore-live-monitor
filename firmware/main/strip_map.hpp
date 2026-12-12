@@ -6,7 +6,7 @@ class StripMap {
 public:
     bool load(meshmon::MapData& map, bool detail = false, size_t* heap_needed = nullptr);
     void project(const meshmon::Viewport& view);
-    void draw(lv_layer_t* layer, const meshmon::BaseMapPalette& palette) const;
+    void draw(lv_layer_t* layer, const meshmon::BaseMapPalette& palette, const meshmon::UrbanMap& urban) const;
 
 private:
     struct Pixel { int16_t x, y; };
@@ -14,7 +14,8 @@ private:
         meshmon::MapPoint source;
         Pixel screen;
     };
-    void fill_strip(lv_layer_t* layer, const lv_area_t& clip, const meshmon::BaseMapPalette& palette) const;
+    void fill_strip(lv_layer_t* layer, const lv_area_t& clip, const meshmon::BaseMapPalette& palette,
+                    const meshmon::UrbanMap& urban) const;
 
     uint32_t west_ = 0, north_ = 0;
     uint16_t width_ = 0, height_ = 0;

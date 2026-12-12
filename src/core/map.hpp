@@ -26,6 +26,7 @@ struct MapPoint {
 struct Place {
     MapPoint point;
     uint8_t tier;
+    bool urban = false;
     std::string name;
 };
 
@@ -35,10 +36,12 @@ struct MapData {
     std::array<std::vector<std::array<MapPoint, 3>>, 3> fill;
     std::array<std::vector<std::array<MapPoint, 2>>, 2> roads;
     std::vector<Place> places;
+    std::streamoff urban_offset = 0;
     struct Size {
         size_t point_refs = 0, places = 0;
         std::array<size_t, 5> shapes{};
         std::array<uint32_t, 4> bounds{};
+        std::streamoff urban_offset = 0;
     };
     static bool validate(std::istream& stream, Size& size, const MapWindow* window = nullptr);
     bool load(std::istream& stream);
@@ -69,6 +72,47 @@ public:
 private:
     Point center_{};
     double scale_ = 1;
+};
+
+// Screen-space runs for the optional, viewport-filtered SCB layer.
+class UrbanMap {
+public:
+    struct Pixel { int16_t x, y; };
+    struct Offset { int32_t x, y; };
+    static constexpr int radius = 2, margin = 20;
+    static constexpr size_t max_areas = 100;
+    class Run {
+    public:
+        Run(int y, int left, int right)
+            : packed_((uint32_t(y + margin) << 20) | (uint32_t(left + margin) << 10) | uint32_t(right + margin)) {}
+        int y() const { return int(packed_ >> 20) - margin; }
+        int left() const { return int((packed_ >> 10) & 1023) - margin; }
+        int right() const { return int(packed_ & 1023) - margin; }
+        bool operator<(Run other) const { return packed_ < other.packed_; }
+    private:
+        uint32_t packed_;
+    };
+
+    bool project(const char* path, const MapData& map, const Viewport& view, size_t max_runs);
+    bool covers(const Viewport& view) const;
+    void release();
+    Offset offset() const { return offset_; }
+    const std::vector<Run>& runs() const { return runs_; }
+    const Pixel* dots() const { return dots_.data(); }
+    size_t dot_count() const { return dot_count_; }
+    bool reduced() const { return reduced_; }
+
+private:
+    bool add_run(size_t first, size_t max_runs, int y, int left, int right);
+    MapWindow window_{};
+    Point center_{};
+    double scale_ = 0;
+    std::string path_;
+    Offset offset_{};
+    std::vector<Run> runs_;
+    std::array<Pixel, max_areas> dots_{};
+    size_t dot_count_ = 0;
+    bool reduced_ = false;
 };
 
 } // namespace meshmon

@@ -1,7 +1,9 @@
 #include "map.hpp"
+#include "map_scanline.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <istream>
 #include <type_traits>
 
@@ -19,6 +21,71 @@ uint32_t read_le(std::istream& stream, size_t count) {
     }
     return value;
 }
+
+using MapTriangle = std::array<MapPoint, 3>;
+
+template<class Shape>
+bool read_shape(std::istream& stream, Shape& shape) {
+    std::array<unsigned char, std::tuple_size_v<Shape> * 4> bytes;
+    if (!stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) return false;
+    for (size_t j = 0; j < shape.size(); ++j) {
+        shape[j] = {uint16_t(bytes[4*j] | bytes[4*j+1] << 8), uint16_t(bytes[4*j+2] | bytes[4*j+3] << 8)};
+    }
+    return true;
+}
+
+struct Settlement {
+    MapPoint anchor, nw, se;
+    uint16_t scale, triangles;
+    bool has_anchor() const { return anchor.x != UINT16_MAX || anchor.y != UINT16_MAX; }
+};
+
+// The optional trailer follows the last place. Keep the legacy header and
+// geometry byte layout so existing maps still validate and load.
+class UrbanReader {
+public:
+    explicit UrbanReader(std::istream& stream) : stream_(stream) {}
+    bool header() {
+        char magic[4];
+        if (!stream_.read(magic, sizeof magic) || std::string_view(magic, sizeof magic) != "URB1") return false;
+        count = read_le(stream_, 2);
+        return stream_ && count && count <= UrbanMap::max_areas;
+    }
+    bool next(Settlement& area, const MapData& map) {
+        const auto point = [&]() { return MapPoint{uint16_t(read_le(stream_, 2)), uint16_t(read_le(stream_, 2))}; };
+        area = {point(), point(), point(), uint16_t(read_le(stream_, 2)), uint16_t(read_le(stream_, 2))};
+        total_ += area.triangles;
+        return stream_ && area.scale && total_ <= 30000 &&
+               (area.triangles || area.has_anchor()) &&
+               (!area.has_anchor() || (area.anchor.x <= map.width && area.anchor.y <= map.height)) &&
+               area.nw.x <= area.se.x && area.nw.y <= area.se.y &&
+               area.se.x <= map.width && area.se.y <= map.height;
+    }
+    bool skip(size_t triangles) { return !triangles || bool(stream_.seekg(triangles * 12, std::ios::cur)); }
+    bool done() { return stream_.peek() == std::char_traits<char>::eof() && !stream_.bad(); }
+    size_t count = 0;
+
+private:
+    std::istream& stream_;
+    size_t total_ = 0;
+};
+
+bool validate_urban(std::istream& stream, const MapData& map) {
+    UrbanReader reader(stream);
+    if (!reader.header()) return false;
+    for (size_t i = 0; i < reader.count; ++i) {
+        Settlement area;
+        if (!reader.next(area, map)) return false;
+        for (size_t j = 0; j < area.triangles; ++j) {
+            MapTriangle shape;
+            if (!read_shape(stream, shape) || std::any_of(shape.begin(), shape.end(), [&](MapPoint p) {
+                return p.x < area.nw.x || p.y < area.nw.y || p.x > area.se.x || p.y > area.se.y;
+            })) return false;
+        }
+    }
+    return reader.done();
+}
+
 bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
               const MapWindow* window = nullptr, const MapData::Size* measured = nullptr) {
     char magic[4]{};
@@ -56,12 +123,9 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
         if (result) target.reserve(capacity);
         for (size_t i = 0; i < shape_counts[layer]; ++i) {
             typename std::decay_t<decltype(target)>::value_type shape;
-            std::array<unsigned char, std::tuple_size_v<decltype(shape)> * 4> bytes;
-            if (!stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) return false;
+            if (!read_shape(stream, shape)) return false;
             uint16_t west = UINT16_MAX, north = UINT16_MAX, east = 0, south = 0;
-            for (size_t j = 0; j < shape.size(); ++j) {
-                auto& p = shape[j];
-                p = {uint16_t(bytes[4*j] | bytes[4*j+1] << 8), uint16_t(bytes[4*j+2] | bytes[4*j+3] << 8)};
+            for (const auto p : shape) {
                 if (p.x > next.width || p.y > next.height) return false;
                 west = std::min(west, p.x);
                 north = std::min(north, p.y);
@@ -83,10 +147,14 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
     }
     const auto place_capacity = measured ? measured->places : place_count;
     if (result) next.places.reserve(place_capacity);
+    bool urban_labels = false;
     for (size_t i = 0; i < place_count; ++i) {
         Place place{};
         if (!point(place.point)) return false;
-        place.tier = read_le(stream, 1);
+        const auto style = read_le(stream, 1);
+        place.tier = style & 0x7f;
+        place.urban = (style & 0x80) != 0;
+        urban_labels |= place.urban;
         const auto length = read_le(stream, 1);
         if (!stream || place.tier > 3 || !length || length > 63) return false;
         char name[63];
@@ -98,7 +166,12 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
             next.places.push_back(std::move(place));
         }
     }
-    if (stream.peek() != std::char_traits<char>::eof() || stream.bad()) return false;
+    if (stream.peek() != std::char_traits<char>::eof()) {
+        next.urban_offset = stream.tellg();
+        if (next.urban_offset <= 0) return false;
+        if (measured ? next.urban_offset != measured->urban_offset : !validate_urban(stream, next)) return false;
+    } else if (stream.bad() || urban_labels || (measured && measured->urban_offset)) return false;
+    selected.urban_offset = next.urban_offset;
     if (result) *result = std::move(next);
     if (size) *size = selected;
     return true;
@@ -161,5 +234,110 @@ Point Viewport::screen(Point world) const {
 Point Viewport::world(Point screen) const {
     return {center_.x + (screen.x - width / 2.0) / scale_,
             center_.y + (screen.y - height / 2.0) / scale_};
+}
+
+void UrbanMap::release() {
+    std::vector<Run>{}.swap(runs_);
+    dot_count_ = 0;
+    path_.clear();
+    scale_ = 0;
+    offset_ = {};
+    reduced_ = false;
+}
+
+bool UrbanMap::covers(const Viewport& view) const {
+    return scale_ == view.scale() && window_.contains({view.world({-radius, -radius}),
+                                                       view.world({Viewport::width + radius, Viewport::height + radius})});
+}
+
+bool UrbanMap::add_run(size_t first, size_t max_runs, int y, int left, int right) {
+    if (!runs_.capacity()) {
+        if (!max_runs) return false;
+        runs_.reserve(max_runs);
+    }
+    // Merge within this settlement only, so a group that exceeds the budget
+    // can be discarded without leaving partial shapes or touching other towns.
+    const auto begin = runs_.begin() + first;
+    auto front = std::lower_bound(begin, runs_.end(), Run(y, left, -margin));
+    if (front != begin && (front - 1)->y() == y && (front - 1)->right() >= left - 1) --front;
+    auto last = front;
+    for (; last != runs_.end() && last->y() == y && last->left() <= right + 1; ++last) {
+        left = std::min(left, last->left());
+        right = std::max(right, last->right());
+    }
+    if (front == last) {
+        if (runs_.size() == max_runs) return false;
+        runs_.insert(front, Run(y, left, right));
+    } else {
+        *front = Run(y, left, right);
+        runs_.erase(front + 1, last);
+    }
+    return true;
+}
+
+bool UrbanMap::project(const char* path, const MapData& map, const Viewport& view, size_t max_runs) {
+    if (!map.urban_offset) {
+        release();
+        return true;
+    }
+    const auto scale = view.scale();
+    const auto center = view.center();
+    const auto pixel = [scale](double value) { return std::lround(value * scale); };
+    if (path_ == path && covers(view) && runs_.capacity() <= max_runs &&
+        (!reduced_ || runs_.capacity() == max_runs)) {
+        offset_ = {int32_t(pixel(center_.x) - pixel(center.x)), int32_t(pixel(center_.y) - pixel(center.y))};
+        return true;
+    }
+    release();
+    static_assert(Viewport::width + 2 * margin < 1024);
+    constexpr ScanClip clip{-margin, -margin, Viewport::width + margin, Viewport::height + margin};
+    const MapWindow window{view.world({clip.x1 - 1., clip.y1 - 1.}),
+                           view.world({clip.x2 + 1., clip.y2 + 1.})};
+    const MapWindow local{{window.nw.x - map.west, window.nw.y - map.north},
+                          {window.se.x - map.west, window.se.y - map.north}};
+    const auto project = [&](MapPoint p) {
+        return Offset{int32_t(pixel(map.west + p.x) - pixel(center.x) + Viewport::width / 2),
+                      int32_t(pixel(map.north + p.y) - pixel(center.y) + Viewport::height / 2)};
+    };
+    std::ifstream file(path, std::ios::binary);
+    file.seekg(map.urban_offset);
+    UrbanReader reader(file);
+    if (!reader.header()) return false;
+    for (size_t i = 0; i < reader.count; ++i) {
+        Settlement area;
+        if (!reader.next(area, map)) return false;
+        const bool polygon = area.triangles && scale * 1000 >= area.scale;
+        bool full = false;
+        if (polygon && area.nw.x <= local.se.x && area.nw.y <= local.se.y &&
+            area.se.x >= local.nw.x && area.se.y >= local.nw.y) {
+            const size_t first = runs_.size();
+            for (size_t j = 0; j < area.triangles; ++j) {
+                MapTriangle shape;
+                if (!read_shape(file, shape)) return false;
+                scan_triangle(project(shape[0]), project(shape[1]), project(shape[2]), clip,
+                              [&](int y, int left, int right) {
+                    if (!full) full = !add_run(first, max_runs, y, left, right);
+                });
+                if (full) {
+                    runs_.erase(runs_.begin() + first, runs_.end());
+                    if (!reader.skip(area.triangles - j - 1)) return false;
+                    reduced_ = true;
+                    break;
+                }
+            }
+        } else if (!reader.skip(area.triangles)) return false;
+        if ((!polygon || full) && area.has_anchor()) {
+            const auto p = project(area.anchor);
+            if (clip.x1 <= p.x && p.x <= clip.x2 && clip.y1 <= p.y && p.y <= clip.y2) {
+                dots_[dot_count_++] = {int16_t(p.x), int16_t(p.y)};
+            }
+        }
+    }
+    if (!reader.done()) return false;
+    path_ = path;
+    scale_ = scale;
+    window_ = window;
+    center_ = center;
+    return true;
 }
 } // namespace meshmon

@@ -17,12 +17,12 @@ import osmium
 from pyproj import Transformer
 from shapely import STRtree, from_wkb, line_merge, make_valid, union_all
 from shapely.geometry import MultiLineString, Point, box
-from shapely.ops import polygonize, transform
+from shapely.ops import polygonize, polylabel, transform
 from shapely.prepared import prep
 
 from make_map import WORLD, mercator
 from make_osm_map import (LINKOPING_PROFILE, ROAD_RANK, SheetBudgetError, area_kind,
-                          build_sheet, parts, prepare_level)
+                          build_sheet, parts, prepare_level, triangles)
 
 LEVELS = ((185, 1800, 1150), (400, 1150, 720), (630, 760, 470))
 FOCUS = {"stångån", "kinda kanal", "motala ström", "göta kanal", "svartån", "storån", "finspångsån"}
@@ -32,6 +32,11 @@ GENERALIZATIONS = (1, 1.35, 1.9, 2.7, 3.8, 5.2, 7.2)
 SCB_SOURCE = "https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/statistiska-tatorter/"
 OSM_SOURCE = "https://download.geofabrik.de/europe/sweden.html"
 HEADER = struct.Struct("<4sII8H")
+URBAN_HEADER = struct.Struct("<4sH")
+URBAN_AREA = struct.Struct("<8H")
+URBAN_TOLERANCE = {0: 6, 185: 2.4, 400: 1.4, 630: 0.85}
+URBAN_CREDIT = (f"Tätortsytor och tätortsnamn: SCB, Statistiska tätorter 2025, CC0 1.0. {SCB_SOURCE}\n"
+                "https://creativecommons.org/publicdomain/zero/1.0/\n").encode()
 
 
 def osm_world(lon, lat, z=None):
@@ -269,6 +274,124 @@ def reference_sheets(directory):
         yield sheet_info(name, data, round(entry["min_scale"]*1000)), data
 
 
+def urban_sources(towns):
+    features = []
+    for _, name, population, geometry in sorted(towns, key=lambda town: -town[2]):
+        polygon = max(parts(geometry, "Polygon"), key=lambda p: p.area)
+        anchor = polylabel(polygon, tolerance=1)
+        x, y = round(anchor.x), round(anchor.y)
+        if not geometry.covers(Point(x, y)):
+            raise ValueError(f"Tätortsankare utanför SCB-gränsen: {name}")
+        w, n, e, s = polygon.bounds
+        # A readable polygon needs both a useful area and enough pixels across.
+        threshold = math.ceil(1000 * max(math.sqrt(16 / polygon.area), 3 / min(e - w, s - n)))
+        features.append((name, 0 if population >= 10_000 else 1, x, y, max(1, threshold), geometry))
+    return features
+
+
+def place_entries(data):
+    _, _, _, _, _, green, wet, borders, rail, road, labels = HEADER.unpack_from(data)
+    start = HEADER.size + 12*(green+wet+borders) + 8*(rail+road)
+    end = start
+    places = []
+    for _ in range(labels):
+        x, y, style, length = struct.unpack_from("<HHBB", data, end)
+        name = data[end+6:end+6+length].decode()
+        places.append((style, name, x, y))
+        end += 6 + length
+    return start, end, places
+
+
+def add_urban_layer(data, sources, simplified):
+    _, west, north, dx, dy, *_ = HEADER.unpack_from(data)
+    limits = box(west, north, west + dx, north + dy)
+    place_start, end, old = place_entries(data)
+    if end != len(data):
+        raise ValueError("Använd ett oförändrat LPM2-baspaket utan tätortslager")
+    official = defaultdict(list)
+    for name, _, _, _, _, shape in sources:
+        official[name.casefold()].append(shape)
+    other_labels = [(style, name, x, y) for style, name, x, y in old if not any(
+        shape.distance(Point(west + x, north + y)) <= 25
+        for shape in official.get(name.casefold(), []))]
+    labels = []
+    areas = []
+    for (name, tier, x, y, threshold, _), geometry in zip(sources, simplified):
+        anchor_here = west <= x <= west + dx and north <= y <= north + dy
+        shapes = triangles(parts(geometry.intersection(limits), "Polygon")) if geometry.intersects(limits) else []
+        shapes.sort(key=lambda shape: (min(p[1] for p in shape), min(p[0] for p in shape)))
+        if not shapes and not anchor_here:
+            continue
+        anchor = (x - west, y - north) if anchor_here else (65535, 65535)
+        if anchor_here:
+            labels.append((tier | 0x80, name, *anchor))
+        local = [value for shape in shapes for a, b in shape for value in (a - west, b - north)]
+        xs, ys = local[::2], local[1::2]
+        bbox = (min(xs), min(ys), max(xs), max(ys)) if local else (0, 0, 0, 0)
+        areas.append(URBAN_AREA.pack(*anchor, *bbox, threshold, len(shapes))
+                     + struct.pack(f"<{len(local)}H", *local))
+    if not areas:
+        return data
+    labels.extend(other_labels)
+    if len(labels) > 200:
+        raise ValueError("För många ortnamn på kartbladet")
+    # Keep every existing OSM/Natural Earth shape byte-for-byte.
+    output = bytearray(data[:place_start])
+    struct.pack_into("<H", output, HEADER.size - 2, len(labels))
+    for style, name, x, y in labels:
+        encoded = name.encode()
+        output.extend(struct.pack("<HHBB", x, y, style, len(encoded)) + encoded)
+    output.extend(URBAN_HEADER.pack(b"URB1", len(areas)))
+    output.extend(b"".join(areas))
+    return output
+
+
+def enhance_library(source, destination, towns):
+    _, *rows = (source / "library.txt").read_text().splitlines()
+    sources = urban_sources(towns)
+    simplified = {scale: [shape.simplify(error, preserve_topology=True) for *_, shape in sources]
+                  for scale, error in URBAN_TOLERANCE.items()}
+    license = (source / "MAP-LICENSE.txt").read_bytes() + URBAN_CREDIT
+    regional = add_urban_layer((source / "lpi.lpm").read_bytes(), sources, simplified[0])
+    (destination / "MAP-LICENSE.txt").write_bytes(license)
+    (destination / "lpi.lpm").write_bytes(regional)
+    entries = []
+    for row in rows:
+        name, _, _, _, _, minimum, *_ = row.split()
+        data = add_urban_layer((source / name).read_bytes(), sources, simplified[int(minimum)])
+        (destination / name).write_bytes(data)
+        entries.append(sheet_info(name, data, int(minimum)))
+    (destination / "library.txt").write_text(f"LPM2-LIBRARY 2 {len(entries)} {len(license)} {crc32(license)} "
+                                             f"{len(regional)} {crc32(regional)}\n" +
+                                             "".join(" ".join(map(str, entry)) + "\n" for entry in entries))
+
+
+def verify_urban(data, anchors):
+    _, end, labels = place_entries(data)
+    if end == len(data):
+        return set()
+    _, west, north, dx, dy, *_ = HEADER.unpack_from(data)
+    magic, count = URBAN_HEADER.unpack_from(data, end)
+    assert magic == b"URB1" and 0 < count <= 100
+    end += URBAN_HEADER.size
+    names = {(x, y): name for style, name, x, y in labels if style & 0x80}
+    covered = set()
+    for _ in range(count):
+        x, y, w, n, e, s, scale, triangles_count = URBAN_AREA.unpack_from(data, end)
+        end += URBAN_AREA.size
+        assert 0 < scale and 0 <= w <= e <= dx and 0 <= n <= s <= dy
+        if (x, y) != (65535, 65535):
+            name = names.pop((x, y))
+            assert (name, x + west, y + north) in anchors
+            assert triangles_count > 0
+            covered.add((name, x + west, y + north))
+        for a, b in struct.iter_unpack("<HH", data[end:end + 12*triangles_count]):
+            assert w <= a <= e and n <= b <= s
+        end += 12*triangles_count
+    assert end == len(data) and not names
+    return covered
+
+
 def verify(directory, towns):
     header, *rows = (directory / "library.txt").read_text().splitlines()
     magic, version, count, license_size, license_crc, regional_size, regional_crc = header.split()
@@ -280,6 +403,8 @@ def verify(directory, towns):
     sheets = defaultdict(list)
     paths = set()
     names = defaultdict(set)
+    anchors = {(name, x, y) for name, _, x, y, _, _ in urban_sources(towns)}
+    urban = {0: verify_urban(regional, anchors)}
     for row in rows:
         name, *numbers = row.split()
         w, n, e, s, scale, maximum, size, crc = map(int, numbers)
@@ -289,13 +414,10 @@ def verify(directory, towns):
         assert sheet_info(name, data, scale) == (name, w, n, e, s, scale, maximum, size, crc)
         xr, yr = 240_000/scale + 1, 144_000/scale + 1
         sheets[scale].append(box(w+xr, n+yr, e-xr, s-yr))
-        _, _, _, _, _, green, wet, borders, rail, road, labels = HEADER.unpack_from(data)
-        pos = HEADER.size + 12*(green+wet+borders) + 8*(rail+road)
-        for _ in range(labels):
-            length = data[pos+5]
-            names[scale].add(data[pos+6:pos+6+length].decode())
-            pos += 6 + length
-        assert pos == size
+        _, end, labels = place_entries(data)
+        names[scale].update(name for _, name, _, _ in labels)
+        if end != size:
+            urban.setdefault(scale, set()).update(verify_urban(data, anchors))
     uncovered = []
     for scale, *_ in LEVELS:
         coverage = prep(union_all(sheets[scale]))
@@ -307,6 +429,9 @@ def verify(directory, towns):
     if paths | {"lpi.lpm"} != {path.name for path in directory.glob("*.lpm")}:
         raise ValueError("Unexpected map files in package")
     print(f"SCB: {len(towns)}/{len(towns)} tätorter täckta på tre nivåer med ortnamn. {len(paths)} kartblad.", flush=True)
+    if any(urban.values()):
+        assert all(urban.get(scale) == anchors for scale in [0, *(level[0] for level in LEVELS)])
+        print(f"SCB: {len(anchors)} polygoner med förankrade namn i regionkartan och på varje detaljnivå.", flush=True)
     return len(paths)
 
 
@@ -376,17 +501,23 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("sdcard/ostergotland"))
     parser.add_argument("--heap", type=int, default=52*1024)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--urban-from", type=Path, help="Reuse a base map library and add the SCB settlement layer")
     args = parser.parse_args()
     towns = scb_towns(args.scb)
     if args.verify_only:
         verify(args.output, towns)
         return
-    if not args.pbf or not args.osm_date:
+    if not args.urban_from and (not args.pbf or not args.osm_date):
         parser.error("--pbf and --osm-date are required to build the package")
     args.output.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="maps-", dir=args.output.parent) as temp:
         directory = Path(temp)
-        write_library(args, towns, directory)
+        if args.urban_from:
+            if args.urban_from.resolve() == args.output.resolve():
+                parser.error("--urban-from and --output must be separate")
+            enhance_library(args.urban_from, directory, towns)
+        else:
+            write_library(args, towns, directory)
         verify(directory, towns)
         args.output.mkdir(exist_ok=True)
         for path in directory.iterdir():

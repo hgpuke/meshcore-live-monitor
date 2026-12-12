@@ -32,7 +32,8 @@ Point map_screen_point(const MapData& map, const Viewport& view, MapPoint point)
     return view.screen({double(map.west + point.x), double(map.north + point.y)});
 }
 
-void draw_base_map(lv_layer_t* layer, const MapData& map, const Viewport& view, const BaseMapPalette& palette) {
+void draw_base_map(lv_layer_t* layer, const MapData& map, const Viewport& view, const BaseMapPalette& palette,
+                   const UrbanMap& urban) {
     const lv_area_t map_area{0, 0, Viewport::width - 1, Viewport::height - 1};
     const auto& layer_clip = layer->_clip_area;
     const lv_area_t clip{std::max(map_area.x1, layer_clip.x1), std::max(map_area.y1, layer_clip.y1),
@@ -63,6 +64,32 @@ void draw_base_map(lv_layer_t* layer, const MapData& map, const Viewport& view, 
                 draw_line(layer, points[i], points[(i + 1) % points.size()], color, 3);
             }
         }
+    }
+
+    const auto offset = urban.offset();
+    const auto urban_color = lv_color_hex(palette.urban);
+    lv_draw_rect_dsc_t urban_fill;
+    lv_draw_rect_dsc_init(&urban_fill);
+    urban_fill.bg_color = urban_color;
+    for (const auto run : urban.runs()) {
+        const int y = run.y() + offset.y;
+        if (y < clip.y1 || y > clip.y2) continue;
+        const int lo = std::max<int>(clip.x1, run.left() + offset.x);
+        const int hi = std::min<int>(clip.x2, run.right() + offset.x);
+        if (lo > hi) continue;
+        const lv_area_t bounds{lo, y, hi, y};
+        lv_draw_rect(layer, &urban_fill, &bounds);
+    }
+    lv_draw_rect_dsc_t dot;
+    lv_draw_rect_dsc_init(&dot);
+    dot.bg_color = urban_color;
+    dot.radius = LV_RADIUS_CIRCLE;
+    for (size_t i = 0; i < urban.dot_count(); ++i) {
+        const auto point = urban.dots()[i];
+        const int x = point.x + offset.x, y = point.y + offset.y, r = UrbanMap::radius;
+        if (x + r < clip.x1 || x - r > clip.x2 || y + r < clip.y1 || y - r > clip.y2) continue;
+        const lv_area_t bounds{x - r, y - r, x + r, y + r};
+        lv_draw_rect(layer, &dot, &bounds);
     }
 
     const uint32_t roads[] = {palette.minor_road, palette.major_road};

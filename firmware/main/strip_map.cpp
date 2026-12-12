@@ -1,5 +1,6 @@
 #include "strip_map.hpp"
 #include "memory.hpp"
+#include "core/map_scanline.hpp"
 #include "presentation/traffic_graphics.hpp"
 
 #include <algorithm>
@@ -48,35 +49,6 @@ bool index_shapes(Sources& sources, Indices& indices, const Vertices& vertices, 
     return true;
 }
 
-constexpr int fraction_bits = 12;
-constexpr int fractional = 1 << fraction_bits;
-
-struct Edge {
-    int x, y, step;
-    template<class P>
-    Edge(P a, P b) : x(a.x * fractional), y(a.y),
-        step(a.y == b.y ? 0 : (b.x - a.x) * fractional / (b.y - a.y)) {}
-    int at(int row) const { return x + (row - y) * step; }
-};
-
-template<class Pixel, class Span>
-void fill_triangle(Pixel a, Pixel b, Pixel c, const lv_area_t& clip, Span span, uint16_t color) {
-    if (std::min({a.x, b.x, c.x}) > clip.x2 || std::max({a.x, b.x, c.x}) < clip.x1) return;
-    if (a.y > b.y) std::swap(a, b);
-    if (b.y > c.y) std::swap(b, c);
-    if (a.y > b.y) std::swap(a, b);
-    const int top = std::max<int>(clip.y1, a.y), bottom = std::min<int>(clip.y2, c.y);
-    if (top > bottom || a.y == c.y) return;
-    const Edge left_or_right(a, c), upper(a, b), lower(b, c);
-    for (int y = top; y <= bottom; ++y) {
-        const int x1 = left_or_right.at(y), x2 = (y < b.y || b.y == c.y ? upper : lower).at(y);
-        // Use the same edge evaluation on both sides of a shared edge.
-        // Round both span ends the same way so adjacent triangles meet.
-        const int lo = std::max<int>(clip.x1, (std::min(x1, x2) + fractional / 2) >> fraction_bits);
-        const int hi = std::min<int>(clip.x2, (std::max(x1, x2) + fractional / 2) >> fraction_bits);
-        if (lo <= hi) span(y, lo, hi, color);
-    }
-}
 } // namespace
 
 bool StripMap::load(MapData& map, bool detail, size_t* heap_needed) {
@@ -121,7 +93,8 @@ void StripMap::project(const Viewport& view) {
     }
 }
 
-void StripMap::fill_strip(lv_layer_t* layer, const lv_area_t& clip, const BaseMapPalette& palette) const {
+void StripMap::fill_strip(lv_layer_t* layer, const lv_area_t& clip, const BaseMapPalette& palette,
+                          const UrbanMap& urban) const {
     // LVGL's RGB565 partial buffer is idle here. Finish earlier paint tasks
     // (e.g. the screen background) before writing the opaque basemap into it.
     while (layer->draw_task_head) lv_draw_dispatch();
@@ -139,27 +112,50 @@ void StripMap::fill_strip(lv_layer_t* layer, const lv_area_t& clip, const BaseMa
     const auto background = detail_ ? land : water;
     for (int y = clip.y1; y <= clip.y2; ++y) span(y, clip.x1, clip.x2, background);
     const uint16_t colors[]{detail_ ? lv_color_to_u16(lv_color_hex(palette.park)) : land, water, land};
-    const lv_area_t local_clip{clip.x1 - offset_x_, clip.y1 - offset_y_,
+    const ScanClip local_clip{clip.x1 - offset_x_, clip.y1 - offset_y_,
                                clip.x2 - offset_x_, clip.y2 - offset_y_};
     const auto local_span = [&](int y, int lo, int hi, uint16_t color) {
         span(y + offset_y_, lo + offset_x_, hi + offset_x_, color);
     };
+    const auto urban_color = lv_color_to_u16(lv_color_hex(palette.urban));
+    const auto urban_offset = urban.offset();
+    const auto draw_urban = [&] {
+        for (const auto run : urban.runs()) {
+            const int y = run.y() + urban_offset.y;
+            if (y < clip.y1 || y > clip.y2) continue;
+            const int lo = std::max<int>(clip.x1, run.left() + urban_offset.x);
+            const int hi = std::min<int>(clip.x2, run.right() + urban_offset.x);
+            if (lo <= hi) span(y, lo, hi, urban_color);
+        }
+    };
+    if (detail_) draw_urban();
     for (size_t group = 0; group < fill_.size(); ++group) {
         for (const auto& shape : fill_[group]) {
             if (detail_ && group == 2 && (shape[0] == shape[1] || shape[1] == shape[2])) continue;
-            fill_triangle(vertices_[shape[0]].screen, vertices_[shape[1]].screen, vertices_[shape[2]].screen,
-                          local_clip, local_span, colors[group]);
+            scan_triangle(vertices_[shape[0]].screen, vertices_[shape[1]].screen, vertices_[shape[2]].screen,
+                          local_clip, [&](int y, int lo, int hi) { local_span(y, lo, hi, colors[group]); });
+        }
+    }
+    if (!detail_) draw_urban();
+    for (size_t i = 0; i < urban.dot_count(); ++i) {
+        const auto point = urban.dots()[i];
+        const int x = point.x + urban_offset.x, y = point.y + urban_offset.y;
+        for (int dy = -UrbanMap::radius; dy <= UrbanMap::radius; ++dy) {
+            if (y + dy < clip.y1 || y + dy > clip.y2) continue;
+            const int dx = UrbanMap::radius - (std::abs(dy) == UrbanMap::radius);
+            const int lo = std::max<int>(clip.x1, x - dx), hi = std::min<int>(clip.x2, x + dx);
+            if (lo <= hi) span(y + dy, lo, hi, urban_color);
         }
     }
 }
 
-void StripMap::draw(lv_layer_t* layer, const BaseMapPalette& palette) const {
+void StripMap::draw(lv_layer_t* layer, const BaseMapPalette& palette, const UrbanMap& urban) const {
     const auto& area = layer->_clip_area;
     const lv_area_t clip{std::max<int32_t>(0, area.x1), std::max<int32_t>(0, area.y1),
                          std::min<int32_t>(Viewport::width - 1, area.x2),
                          std::min<int32_t>(Viewport::height - 1, area.y2)};
     if (clip.x1 > clip.x2 || clip.y1 > clip.y2) return;
-    fill_strip(layer, clip, palette);
+    fill_strip(layer, clip, palette, urban);
 
     const auto draw_segment = [&](uint16_t from, uint16_t to, uint32_t color, int width = 1) {
         const auto a = vertices_[from].screen, b = vertices_[to].screen;

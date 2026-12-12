@@ -229,7 +229,7 @@ int run(const Options& config) {
     }
     Display display;
     display.start();
-    Scene scene(registry, map);
+    Scene scene(registry, map, config.map);
     int64_t now_ms = monotonic_ms();
     Traffic traffic(registry, [&](const Link& link) { scene.on_link(link, now_ms); });
     ReplaySource replay(config.capture, config.speed, config.loop);

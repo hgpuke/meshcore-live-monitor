@@ -126,9 +126,11 @@ lv_obj_t* panel_object(int y, int height) {
 }
 } // namespace
 
-Scene::Scene(const Registry& registry, const MapData& map)
-    : registry_(registry), map_(map), map_object_(panel_object(0, H)), status_object_(panel_object(H, 32)),
+Scene::Scene(const Registry& registry, const MapData& map, std::string map_path)
+    : registry_(registry), map_(map), map_path_(std::move(map_path)),
+      map_object_(panel_object(0, H)), status_object_(panel_object(H, 32)),
       trace_debug_(std::getenv("MESHMON_TRACE_DEBUG") != nullptr) {
+    project_urban();
     constexpr auto regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
     constexpr auto bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
     detail_font_ = lv_freetype_font_create(regular, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, 12,
@@ -153,8 +155,16 @@ Scene::~Scene() {
     if (main_font_) lv_freetype_font_delete(main_font_);
 }
 
+void Scene::project_urban() {
+    if (!map_path_.empty() && !urban_.project(map_path_.c_str(), map_, view_, 30000)) {
+        urban_.release();
+        std::fputs("Could not read the SCB settlement layer\n", stderr);
+    }
+}
+
 void Scene::reset() {
     view_.reset();
+    project_urban();
     lv_obj_invalidate(map_object_);
 }
 void Scene::clear() {
@@ -165,10 +175,12 @@ void Scene::clear() {
 }
 void Scene::pan(double x, double y) {
     view_.pan(x, y);
+    project_urban();
     lv_obj_invalidate(map_object_);
 }
 void Scene::zoom(double factor, Point anchor) {
     view_.zoom(factor, anchor);
+    project_urban();
     lv_obj_invalidate(map_object_);
 }
 
@@ -290,7 +302,7 @@ void Scene::draw_map(lv_layer_t* layer) {
     const auto* detail = detail_font_ ? detail_font_ : LV_FONT_DEFAULT;
     const auto* place_text = place_font_ ? place_font_ : LV_FONT_DEFAULT;
     const auto* main = main_font_ ? main_font_ : LV_FONT_DEFAULT;
-    draw_base_map(layer, map_, view_, theme.map);
+    draw_base_map(layer, map_, view_, theme.map, urban_);
     const bool zoomed = view_.scale() >= 0.1;
 
     traces_visible_ = 0;
@@ -344,7 +356,7 @@ void Scene::draw_map(lv_layer_t* layer) {
     const int scale_width = std::max(1, px(units * view_.scale()));
     const int scale_right = 9 + scale_width;
     constexpr lv_area_t controls{446, 8, 471, 81};
-    constexpr lv_area_t attribution{365, 270, 472, H - 1};
+    const lv_area_t attribution{map_.urban_offset ? 324 : 365, 270, 472, H - 1};
     constexpr lv_area_t selection{59, 246, 420, 272};
     std::array<lv_area_t, 64> placed{};
     size_t placed_count = 0;
@@ -363,7 +375,7 @@ void Scene::draw_map(lv_layer_t* layer) {
         const int width = size.x + 2;
         const int height = font->line_height;
         const int x = px(p.x), y = px(p.y);
-        constexpr int gap = 8;
+        const int gap = place.urban ? 4 : 8;
         const lv_point_t positions[]{
             {x + gap, y - height / 2}, {x - width - gap, y - height / 2},
             {x - width / 2, y + gap}, {x - width / 2, y - height - gap},
@@ -371,7 +383,9 @@ void Scene::draw_map(lv_layer_t* layer) {
         };
         std::optional<lv_area_t> best;
         auto fewest = marker_count + 1;
-        for (const auto pos : positions) {
+        const size_t position_count = place.urban ? 4 : std::size(positions);
+        for (size_t i = 0; i < position_count; ++i) {
+            const auto pos = positions[i];
             const lv_area_t area{pos.x, pos.y, pos.x + width - 1, pos.y + height - 1};
             if (area.x1 < 4 || area.x2 >= W - 4 || area.y1 < 4 || area.y2 >= H - 4) continue;
             if (std::any_of(placed.begin(), placed.begin() + placed_count,
@@ -388,7 +402,7 @@ void Scene::draw_map(lv_layer_t* layer) {
         if (!best || placed_count == placed.size()) continue;
         placed[placed_count++] = *best;
         const lv_area_t origin{x, y, x, y};
-        if (std::none_of(markers.begin(), markers.begin() + marker_count,
+        if (!place.urban && std::none_of(markers.begin(), markers.begin() + marker_count,
                          [&](const auto& marker) { return overlaps(origin, marker, 2); })) {
             dot(layer, p, 1, theme.muted);
         }
@@ -410,7 +424,8 @@ void Scene::draw_map(lv_layer_t* layer) {
     line(layer, {9, 266}, {9, 270}, theme.muted);
     line(layer, {double(scale_right), 266}, {double(scale_right), 270}, theme.muted);
     text(layer, detail, 9, 272, 42, "5 km", theme.label);
-    text(layer, detail, attribution.x1, 272, lv_area_get_width(&attribution), "Natural Earth",
+    text(layer, detail, attribution.x1, 272, lv_area_get_width(&attribution),
+         map_.urban_offset ? "Natural Earth · SCB" : "Natural Earth",
          theme.muted, LV_TEXT_ALIGN_RIGHT);
 
     if (selected_ && selected_->location) {
