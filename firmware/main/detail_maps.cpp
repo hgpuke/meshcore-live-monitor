@@ -9,18 +9,13 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <new>
 
 using namespace meshmon;
 
 namespace {
 constexpr size_t max_entries = 16;
 
-bool window_input_fits(const MapData::Size& size) {
-    constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    // Raw geometry plus sorting scratch. StripMap checks exact index sizes after deduplication.
-    return heap_caps_get_free_size(caps) >= size.point_refs * 8 + size.places * 128 + 12 * 1024 &&
-           heap_caps_get_largest_free_block(caps) >= size.point_refs * 4 + 512;
-}
 } // namespace
 
 void DetailMaps::release() {
@@ -80,7 +75,7 @@ void DetailMaps::read_manifest() {
     }
 }
 
-bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Viewport& view) {
+bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Viewport& view) try {
     const auto window = [&](double margin) {
         return MapWindow{view.world({-margin, -margin}),
                          view.world({Viewport::width + margin, Viewport::height + margin})};
@@ -93,26 +88,53 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
     }
     sd_maintenance::recover_map(path);
     std::ifstream file(path, std::ios::binary);
-    if (!file) return false;
+    if (!file) {
+        ESP_LOGW(tag, "Detail map could not be opened: %s", path);
+        return false;
+    }
     active_ = false;
     map_ = {};
     strip_ = {};
     MapData::Size size{};
+    size_t need_free = 0, need_block = 0;
     // Keep a small margin so a short drag can reuse the loaded geometry.
-    for (const auto& candidate : {window(16), visible}) {
-        if (!MapData::validate(file, size, &candidate)) break;
+    for (const int margin : {16, 2}) {
+        const auto candidate = window(margin);
+        if (!MapData::validate(file, size, &candidate) || std::abs(size.bounds[0] - bounds.nw.x) > 1 ||
+            std::abs(size.bounds[1] - bounds.nw.y) > 1 || std::abs(size.bounds[2] - bounds.se.x) > 1 ||
+            std::abs(size.bounds[3] - bounds.se.y) > 1) {
+            ESP_LOGW(tag, "Invalid detail map or manifest extent: %s", path);
+            return false;
+        }
         file.clear();
         file.seekg(0);
-        if (!window_input_fits(size)) continue;
+        need_free = size.point_refs * 8 + size.places * 128 + 12 * 1024;
+        need_block = size.point_refs * 4 + 512;
+        if (heap_caps_get_free_size(internal) < need_free || heap_caps_get_largest_free_block(internal) < need_block) continue;
         MapData next;
-        if (!next.load_window(file, candidate, size) || std::abs(next.west - bounds.nw.x) > 1 ||
-            std::abs(next.north - bounds.nw.y) > 1 ||
-            std::abs(next.west + next.width - bounds.se.x) > 1 ||
-            std::abs(next.north + next.height - bounds.se.y) > 1) break;
+        if (!next.load_window(file, candidate, size)) {
+            ESP_LOGW(tag, "Detail map could not be read after validation: %s", path);
+            return false;
+        }
         file.clear();
         file.seekg(0);
         StripMap next_strip;
-        if (!next_strip.load(next, true)) continue;
+        size_t index_bytes = 0;
+        if (!next_strip.load(next, true, &index_bytes)) {
+            if (!index_bytes) {
+                ESP_LOGW(tag, "Detail map exceeds index range: %s", path);
+                return false;
+            }
+            // Measure while the temporary geometry still occupies heap.
+            need_free = index_bytes + 12 * 1024;
+            need_block = index_bytes;
+            if (margin == 2) {
+                ESP_LOGW(tag, "Insufficient heap for detail index: %s free=%zu/%zu largest=%zu/%zu", path,
+                         heap_caps_get_free_size(internal), need_free, heap_caps_get_largest_free_block(internal), need_block);
+                return false;
+            }
+            continue;
+        }
         map_ = std::move(next);
         strip_ = std::move(next_strip);
         strip_.project(view);
@@ -126,8 +148,13 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
         memory("detail map");
         return true;
     }
-    ESP_LOGW(tag, "Invalid detail or insufficient heap: %s (%zu refs, %zu places)",
-             path, size.point_refs, size.places);
+    ESP_LOGW(tag, "Insufficient heap for detail window: %s (%zu refs, %zu places) free=%zu/%zu largest=%zu/%zu",
+             path, size.point_refs, size.places, heap_caps_get_free_size(internal), need_free,
+             heap_caps_get_largest_free_block(internal), need_block);
+    return false;
+} catch (const std::bad_alloc&) {
+    ESP_LOGW(tag, "Detail map allocation failed: %s", path);
+    memory("detail allocation failed");
     return false;
 }
 

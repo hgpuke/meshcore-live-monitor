@@ -50,9 +50,11 @@ Point web_mercator(Position position);
 class Viewport {
 public:
     static constexpr int width = 480, height = 288;
-    static constexpr double zoom_step = 1.5, max_scale = 0.96;
+    static constexpr double zoom_step = 1.5, min_scale = 0.046, max_scale = 0.96;
     Viewport() { reset(); }
     void reset();
+    Point center() const { return center_; }
+    bool restore(Point center, double scale);
     void zoom(double factor, Point screen);
     void pan(double dx, double dy);
     Point screen(Point world) const;

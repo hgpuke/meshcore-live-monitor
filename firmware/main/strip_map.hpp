@@ -4,7 +4,7 @@
 
 class StripMap {
 public:
-    bool load(meshmon::MapData& map, bool detail = false);
+    bool load(meshmon::MapData& map, bool detail = false, size_t* heap_needed = nullptr);
     void project(const meshmon::Viewport& view);
     void draw(lv_layer_t* layer, const meshmon::BaseMapPalette& palette) const;
 

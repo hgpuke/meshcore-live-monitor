@@ -219,26 +219,26 @@ bool TrafficView::advance(int64_t now) {
     return submitted != 0;
 }
 
-void TrafficView::draw_links(lv_layer_t* layer) const {
+void TrafficView::draw_links(lv_layer_t* layer, bool dark) const {
     const auto clip = layer->_clip_area;
     constexpr int width = tile_width * 2;
     // Keep the ARGB layers small even on a full band.
     for (int32_t x = clip.x1; x <= clip.x2; x += width) {
         layer->_clip_area.x1 = x;
         layer->_clip_area.x2 = std::min(clip.x2, x + width - 1);
-        draw_links_in_clip(layer);
+        draw_links_in_clip(layer, dark);
     }
     layer->_clip_area = clip;
 }
 
-void TrafficView::draw_links_in_clip(lv_layer_t* layer) const {
+void TrafficView::draw_links_in_clip(lv_layer_t* layer, bool dark) const {
     const auto& clip = layer->_clip_area;
     unsigned queued = 0;
     draw_in_order(traces_, [&](const Stroke& stroke) { return touches(stroke, clip, true); },
         [&](const Stroke& stroke) {
             const auto opacity = trace_opacity(now_ - stroke.start);
             if (opacity <= LV_OPA_MIN) return;
-            draw_trace(layer, stroke.a, stroke.b, light_packet, light_outline, opacity,
+            draw_trace(layer, stroke.a, stroke.b, dark ? dark_packet : light_packet, dark ? dark_outline : light_outline, opacity,
                        stroke.evidence == Evidence::Verified, true);
             // Drain in batches to bound draw tasks without hiding traces.
             if (++queued == 8) {
@@ -252,18 +252,19 @@ void TrafficView::draw_links_in_clip(lv_layer_t* layer) const {
         return stroke.evidence == Evidence::Remaining && now_ >= stroke.start && touches(stroke, clip, false);
     }, [&](const Stroke& stroke) {
         draw_active_link(layer, stroke.a, stroke.b, stroke.evidence, now_ - stroke.start,
-                         light_packet, light_outline, light_planned);
+                         dark ? dark_packet : light_packet, dark ? dark_outline : light_outline,
+                         dark ? dark_planned : light_planned);
     });
 }
 
-void TrafficView::draw_pulses(lv_layer_t* layer) const {
+void TrafficView::draw_pulses(lv_layer_t* layer, bool dark) const {
     for (const auto& trail : trails_) {
         const auto age = now_ / 40 * 40 - trail.start;
         if (!trail.from || trail.evidence == Evidence::Remaining || age < 0 || age > flight_time) continue;
         const auto point = pulse_position(trail.a, trail.b, age);
         if (!overlaps(point_area(point, 6), layer->_clip_area)) continue;
-        dot(layer, point, 6, light_nodes.outline);
-        dot(layer, point, 4, light_packet);
+        dot(layer, point, 6, (dark ? dark_nodes : light_nodes).outline);
+        dot(layer, point, 4, dark ? dark_packet : light_packet);
         dot(layer, point, 2, 0xffffff);
     }
 }

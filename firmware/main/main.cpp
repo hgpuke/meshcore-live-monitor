@@ -1,6 +1,7 @@
 #include "presentation/base_map.hpp"
 #include "live.hpp"
 #include "node_refresh.hpp"
+#include "view_settings.hpp"
 #include "memory.hpp"
 #include "traffic_view.hpp"
 #include "touch.hpp"
@@ -28,8 +29,11 @@
 #include <cmath>
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <initializer_list>
+#include <new>
 
 extern "C" const lv_font_t map_text, map_text_10, map_text_14;
 
@@ -66,14 +70,18 @@ int64_t detail_restore_at = 0;
 constexpr size_t node_limit = 144;
 meshmon::Registry registry{node_limit};
 TrafficView traffic_view;
+void record_activity(const meshmon::Node& node, int64_t time_ms, const meshmon::Signal* signal);
 meshmon::Traffic traffic{registry, [](const meshmon::Link& link) {
     traffic_view.on_link(link, view, esp_timer_get_time() / 1000);
-}, {6, 4, 12, 16}};
+}, {6, 4, 12, 16}, record_activity};
 
 struct Marker {
     const meshmon::Node* node;
-    meshmon::Point point;
+    float x, y;
     meshmon::Role role;
+    uint32_t activity_s = 0, signal_s = 0;
+    meshmon::Signal signal{};
+    meshmon::Point point() const { return {x, y}; }
 };
 std::array<Marker, node_limit> markers;
 size_t markers_used = 0;
@@ -100,11 +108,29 @@ lv_obj_t* wifi_label;
 lv_obj_t* mqtt_label;
 lv_obj_t* reports_label;
 lv_obj_t* attribution;
-std::array<lv_obj_t*, 3> navigation_controls;
+lv_obj_t* status_bar;
+lv_obj_t* region_label;
+std::array<lv_obj_t*, 5> navigation_controls;
 bool sd_ready = false, map_ready = false;
 bool maintenance_requested = false, server_ready = false, stop_failed = false;
 lv_obj_t* maintenance_panel = nullptr;
 lv_obj_t* maintenance_info = nullptr;
+
+lv_obj_t* popup = nullptr;
+lv_obj_t* popup_panel = nullptr;
+lv_obj_t* popup_title = nullptr;
+lv_obj_t* popup_text = nullptr;
+lv_obj_t* theme_label = nullptr;
+const Marker* selected_marker = nullptr;
+meshmon::Point tap_point{};
+uint32_t popup_updated_s = 0;
+
+struct UiPalette { uint32_t panel, border, text, label, pressed; };
+const UiPalette& ui_palette() {
+    static constexpr UiPalette light{0xf4f7f8, 0x9babb0, 0x192c35, 0x192c35, 0xd4e5f3};
+    static constexpr UiPalette dark{0x101b25, 0x52636c, 0xf6f9fa, 0xf6f9fa, 0x314d67};
+    return view_settings::dark() ? dark : light;
+}
 
 void delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
@@ -265,23 +291,39 @@ bool load_map() {
     }
     for (const auto* path : {sd_maintenance::maps_regional_map, sd_maintenance::regional_map, static_cast<const char*>(packaged)}) {
         if (!*path) continue;
-        sd_maintenance::recover_map(path);
-        std::ifstream file(path, std::ios::binary);
-        if (!file) continue;
-        meshmon::MapData::Size size{};
-        if (!meshmon::MapData::validate(file, size) || !sd_maintenance::map_fits(size)) {
-            ESP_LOGW(tag, "Invalid map or insufficient heap for %s", path);
-            continue;
+        try {
+            sd_maintenance::recover_map(path);
+            std::ifstream file(path, std::ios::binary);
+            if (!file) continue;
+            meshmon::MapData::Size size{};
+            if (!meshmon::MapData::validate(file, size)) {
+                ESP_LOGW(tag, "Invalid regional map: %s", path);
+                continue;
+            }
+            if (!sd_maintenance::map_fits(size)) {
+                ESP_LOGW(tag, "Insufficient heap for regional map: %s", path);
+                continue;
+            }
+            file.clear();
+            file.seekg(0);
+            meshmon::MapData next_map;
+            StripMap next_strip;
+            if (!next_map.load(file)) {
+                ESP_LOGW(tag, "Regional map could not be read after validation: %s", path);
+                continue;
+            }
+            size_t index_bytes = 0;
+            if (!next_strip.load(next_map, false, &index_bytes)) {
+                ESP_LOGW(tag, "%s: %s", index_bytes ? "Insufficient heap for regional index" : "Invalid regional index", path);
+                continue;
+            }
+            map = std::move(next_map);
+            strip_map = std::move(next_strip);
+            ESP_LOGI(tag, "Loaded %s: %zu places", path, map.places.size());
+            return true;
+        } catch (const std::bad_alloc&) {
+            ESP_LOGW(tag, "Regional map allocation failed: %s", path);
         }
-        file.clear();
-        file.seekg(0);
-        meshmon::MapData next_map;
-        StripMap next_strip;
-        if (!file || !next_map.load(file) || !next_strip.load(next_map)) continue;
-        map = std::move(next_map);
-        strip_map = std::move(next_strip);
-        ESP_LOGI(tag, "Loaded %s: %zu places", path, map.places.size());
-        return true;
     }
     return false;
 }
@@ -293,17 +335,35 @@ void refresh_markers(bool reproject = false) {
     for (const auto& [key, node] : registry.nodes()) {
         if (!node.location) continue;
         const auto point = view.screen(meshmon::web_mercator(*node.location));
+        const float x = point.x, y = point.y;
         const auto end = markers.begin() + markers_used;
         const auto marker = std::find_if(markers.begin(), end, [&](const Marker& old) { return old.node == &node; });
         if (marker == end) {
-            markers[markers_used++] = {&node, point, node.role};
+            markers[markers_used++] = {&node, x, y, node.role};
         } else {
-            if (marker->point.x == point.x && marker->point.y == point.y && marker->role == node.role) continue;
-            if (!reproject) traffic_view.damage_marker(marker->point);
-            *marker = {&node, point, node.role};
+            if (marker->x == x && marker->y == y && marker->role == node.role) continue;
+            if (!reproject) traffic_view.damage_marker(marker->point());
+            marker->x = x;
+            marker->y = y;
+            marker->role = node.role;
         }
         if (!reproject) traffic_view.damage_marker(point);
     }
+}
+
+void record_activity(const meshmon::Node& node, int64_t time_ms, const meshmon::Signal* signal) {
+    if (!node.location) return;
+    refresh_markers();
+    const auto end = markers.begin() + markers_used;
+    const auto marker = std::find_if(markers.begin(), end, [&](const Marker& item) { return item.node == &node; });
+    if (marker == end) return;
+    const auto timestamp = static_cast<uint32_t>(time_ms / 1000) + 1;
+    marker->activity_s = timestamp;
+    if (signal && (signal->rssi != meshmon::Signal::unknown || signal->snr != meshmon::Signal::unknown)) {
+        marker->signal = *signal;
+        marker->signal_s = timestamp;
+    }
+
 }
 
 void apply_navigation() {
@@ -321,6 +381,9 @@ void apply_navigation() {
     DIAG_LOG("Navigation start scale=%.4f projection_us=%" PRId64, view.scale(), projection_us);
 }
 
+void open_node(meshmon::Point point);
+void open_settings();
+
 void drag_map(lv_event_t* event) {
     if (!map_ready) return;
     auto* input = lv_indev_active();
@@ -328,12 +391,15 @@ void drag_map(lv_event_t* event) {
     static lv_point_t last{};
     static bool tracking = false, dragging = false;
     const auto code = lv_event_get_code(event);
-    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-        tracking = false;
-        return;
-    }
     lv_point_t point{};
     lv_indev_get_point(input, &point);
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        const bool tap = code == LV_EVENT_RELEASED && tracking && !dragging &&
+                         std::abs(point.x - last.x) + std::abs(point.y - last.y) < 5;
+        tracking = false;
+        if (tap && !view_pending && !traffic_view.navigating()) open_node({double(point.x), double(point.y)});
+        return;
+    }
     if (code == LV_EVENT_PRESSED) {
         last = point;
         tracking = true;
@@ -350,17 +416,21 @@ void drag_map(lv_event_t* event) {
     view_pending = true;
 }
 
-lv_obj_t* map_button(lv_obj_t* terrain, int row, const char* text) {
-    auto* button = lv_button_create(terrain);
-    lv_obj_remove_style_all(button);
-    lv_obj_set_size(button, 34, 32);
-    lv_obj_set_pos(button, width - 42, 8 + row * 36);
+void style_button(lv_obj_t* button) {
+    const auto& colors = ui_palette();
     lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0xf4f7f8), 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0xd4e5f3), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(button, lv_color_hex(colors.panel), 0);
+    lv_obj_set_style_bg_color(button, lv_color_hex(colors.pressed), LV_STATE_PRESSED);
     lv_obj_set_style_radius(button, 5, 0);
     lv_obj_set_style_border_width(button, 1, 0);
-    lv_obj_set_style_border_color(button, lv_color_hex(0x9babb0), 0);
+    lv_obj_set_style_border_color(button, lv_color_hex(colors.border), 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(button, 0), lv_color_hex(colors.text), 0);
+}
+
+lv_obj_t* button_with_label(lv_obj_t* parent, int w, int h, const char* text, const lv_font_t* font = &map_text_14) {
+    auto* button = lv_button_create(parent);
+    lv_obj_remove_style_all(button);
+    lv_obj_set_size(button, w, h);
     lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(button, LV_OBJ_FLAG_PRESS_LOCK);
     lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
@@ -368,9 +438,15 @@ lv_obj_t* map_button(lv_obj_t* terrain, int row, const char* text) {
     lv_obj_set_ext_click_area(button, 2);
     auto* label = lv_label_create(button);
     lv_label_set_text_static(label, text);
-    lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(label, font, 0);
     lv_obj_center(label);
+    style_button(button);
+    return button;
+}
+
+lv_obj_t* map_button(lv_obj_t* terrain, int row, const char* text) {
+    auto* button = button_with_label(terrain, 34, 32, text, &lv_font_montserrat_16);
+    lv_obj_set_pos(button, width - 42, 8 + row * 36);
     return button;
 }
 
@@ -392,7 +468,7 @@ void navigation_buttons(lv_obj_t* terrain) {
                      int(point.x), int(point.y));
             if (code != LV_EVENT_CLICKED) return;
             if (control->action == Action::Home) {
-                requested_view.reset();
+                requested_view = view_settings::home();
             } else {
                 constexpr meshmon::Point center{width / 2.0, meshmon::Viewport::height / 2.0};
                 constexpr auto step = meshmon::Viewport::zoom_step;
@@ -405,9 +481,11 @@ void navigation_buttons(lv_obj_t* terrain) {
         }
     }
     if (sd_ready) {
-        auto* sd = map_button(terrain, 3, "SD");
-        lv_obj_add_event_cb(sd, [](lv_event_t*) { maintenance_requested = true; }, LV_EVENT_CLICKED, nullptr);
+        navigation_controls[3] = map_button(terrain, 3, "SD");
+        lv_obj_add_event_cb(navigation_controls[3], [](lv_event_t*) { maintenance_requested = true; }, LV_EVENT_CLICKED, nullptr);
     }
+    navigation_controls[4] = map_button(terrain, 4, LV_SYMBOL_SETTINGS);
+    lv_obj_add_event_cb(navigation_controls[4], [](lv_event_t*) { open_settings(); }, LV_EVENT_CLICKED, nullptr);
 }
 
 void count_label(lv_obj_t* label, uint64_t count, const char* text) {
@@ -487,9 +565,9 @@ void render_traffic(int64_t now, live::Status status) {
                  " interrupted=%" PRIu32 " queue_peak=%" PRIu32 " rejected=%" PRIu64 " nodes=%zu",
                  status.reports, stats.events, status.filtered, status.queue_full, status.oversized,
                  status.malformed, status.interrupted, status.queue_peak, stats.rejected, registry.nodes().size());
-        DIAG_LOG("Traffic detail: links=%" PRIu64 " route_capacity_drops=%" PRIu64
+        DIAG_LOG("Traffic detail: links=%" PRIu64 " route_claim_drops=%" PRIu64 " route_delivered_drops=%" PRIu64
                  " redraws=%" PRIu32 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
-                 stats.links, stats.link_capacity_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
+                 stats.links, stats.route_claim_drops, stats.route_delivered_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
         memory("live traffic", true);
         batches = sum_us = max_us = map_pixels_sent = 0;
     }
@@ -510,7 +588,7 @@ void project_map() {
     if (!detail) strip_map.project(view);
     const auto& current = detail ? *detail : map;
     place_label_count = 0;
-    constexpr lv_area_t buttons{435, 6, 474, 151};
+    constexpr lv_area_t buttons{435, 6, 474, 186};
     lv_point_t credit_size{};
     lv_text_get_size(&credit_size, map_credit(), &map_text, 0, 0, width, LV_TEXT_FLAG_EXPAND);
     const lv_area_t credit{width - 8 - credit_size.x, meshmon::Viewport::height - 18,
@@ -549,7 +627,7 @@ void project_map() {
 void draw_places(lv_layer_t* layer) {
     lv_draw_label_dsc_t label;
     lv_draw_label_dsc_init(&label);
-    label.color = lv_color_hex(0x192c35);
+    label.color = lv_color_hex(ui_palette().label);
     for (size_t i = 0; i < place_label_count; ++i) {
         const auto& place = place_labels[i];
         if (!label_overlaps(place.area, layer->_clip_area)) continue;
@@ -563,15 +641,15 @@ void update_map_display(const char* status) {
     lv_label_set_text_static(attribution, status);
     lv_obj_align(attribution, map_ready ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_CENTER, -8,
                  map_ready ? meshmon::Viewport::height - 16 : 0);
-    for (auto* control : navigation_controls) {
-        if (map_ready) lv_obj_remove_flag(control, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(control, LV_OBJ_FLAG_HIDDEN);
+    for (size_t i = 0; i < 3; ++i) {
+        if (map_ready) lv_obj_remove_flag(navigation_controls[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(navigation_controls[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
 
 void show(const char* map_status) {
     auto* screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0xf4f7f8), 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(ui_palette().panel), 0);
     auto* terrain = lv_obj_create(screen);
     lv_obj_remove_style_all(terrain);
     lv_obj_set_size(terrain, width, meshmon::Viewport::height);
@@ -587,39 +665,234 @@ void show(const char* map_status) {
         if (!map_ready) return;
         auto* layer = lv_event_get_layer(event);
         const auto geometry_start = esp_timer_get_time();
-        (details.data() ? details.raster() : strip_map).draw(layer, meshmon::light_base_map);
+        const bool dark = view_settings::dark();
+        (details.data() ? details.raster() : strip_map).draw(layer, dark ? meshmon::dark_base_map : meshmon::light_base_map);
         measured.geometry_us += esp_timer_get_time() - geometry_start;
-        traffic_view.draw_links(layer);
+        traffic_view.draw_links(layer, dark);
         for (size_t i = 0; i < markers_used; ++i) {
-            meshmon::draw_map_node(layer, markers[i].point, markers[i].role, meshmon::light_nodes);
+            meshmon::draw_map_node(layer, markers[i].point(), markers[i].role, dark ? meshmon::dark_nodes : meshmon::light_nodes);
         }
-        traffic_view.draw_pulses(layer);
+        traffic_view.draw_pulses(layer, dark);
         draw_places(layer);
     }, LV_EVENT_DRAW_MAIN, nullptr);
     navigation_buttons(terrain);
     attribution = lv_label_create(screen);
-    lv_obj_set_style_text_color(attribution, lv_color_hex(0x192c35), 0);
+    lv_obj_set_style_text_color(attribution, lv_color_hex(ui_palette().text), 0);
     lv_obj_set_style_text_font(attribution, &map_text, 0);
     update_map_display(map_status);
 
+    status_bar = lv_obj_create(screen);
+    lv_obj_remove_style_all(status_bar);
+    lv_obj_remove_flag(status_bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(status_bar, 0, meshmon::Viewport::height);
+    lv_obj_set_size(status_bar, width, height - meshmon::Viewport::height);
+    lv_obj_set_style_bg_opa(status_bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(status_bar, lv_color_hex(ui_palette().panel), 0);
     const auto status_field = [&](int x) {
-        auto* label = lv_label_create(screen);
-        lv_obj_set_style_text_color(label, lv_color_hex(0x192c35), 0);
+        auto* label = lv_label_create(status_bar);
+        lv_obj_set_style_text_color(label, lv_color_hex(ui_palette().text), 0);
         lv_obj_set_style_text_font(label, &lv_font_montserrat_16, 0);
-        lv_obj_set_pos(label, x, meshmon::Viewport::height + 7);
+        lv_obj_set_pos(label, x, 7);
         return label;
     };
     wifi_label = status_field(50);
     mqtt_label = status_field(158);
     reports_label = status_field(271);
     events_label = status_field(374);
-    lv_label_set_text_static(status_field(8), "LPI");
+    region_label = status_field(8);
+    lv_label_set_text_static(region_label, "LPI");
     update_status({"WiFi", "MQTT av", 0, 0}, 0);
     lv_refr_now(nullptr);
     ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
     memory("first frame");
     log_lcd_clock();
     map_pixels_sent = 0;
+}
+
+void close_popup() {
+    if (!popup) return;
+    auto* overlay = popup;
+    popup = popup_panel = popup_title = popup_text = theme_label = nullptr;
+    selected_marker = nullptr;
+    popup_updated_s = 0;
+    lv_obj_delete(overlay);
+    memory("map panel closed");
+}
+
+void style_popup() {
+    const auto& colors = ui_palette();
+    lv_obj_set_style_bg_color(popup_panel, lv_color_hex(colors.panel), 0);
+    lv_obj_set_style_border_color(popup_panel, lv_color_hex(colors.border), 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_count(popup_panel); ++i) {
+        auto* child = lv_obj_get_child(popup_panel, i);
+        if (lv_obj_check_type(child, &lv_button_class)) style_button(child);
+        else lv_obj_set_style_text_color(child, lv_color_hex(colors.text), 0);
+    }
+}
+
+bool create_popup(const char* title, int panel_height) {
+    if (popup || maintenance_panel) return false;
+    if (heap_caps_get_free_size(internal) < 16 * 1024 || heap_caps_get_largest_free_block(internal) < 2048) {
+        ESP_LOGW(tag, "Insufficient heap for map panel");
+        return false;
+    }
+    popup = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(popup);
+    lv_obj_remove_flag(popup, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(popup, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(popup, width, meshmon::Viewport::height);
+    lv_obj_add_event_cb(popup, [](lv_event_t* event) {
+        if (lv_event_get_target(event) == lv_event_get_current_target(event)) close_popup();
+    }, LV_EVENT_CLICKED, nullptr);
+    popup_panel = lv_obj_create(popup);
+    lv_obj_remove_style_all(popup_panel);
+    lv_obj_remove_flag(popup_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(popup_panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(popup_panel, 394, panel_height);
+    lv_obj_center(popup_panel);
+    lv_obj_set_style_bg_opa(popup_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(popup_panel, 6, 0);
+    lv_obj_set_style_border_width(popup_panel, 1, 0);
+
+    popup_title = lv_label_create(popup_panel);
+    lv_obj_set_style_text_font(popup_title, &map_text_14, 0);
+    lv_obj_set_width(popup_title, 364);
+    lv_label_set_long_mode(popup_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(popup_title, 14, 12);
+    lv_label_set_text_static(popup_title, title);
+    popup_text = lv_label_create(popup_panel);
+    lv_obj_set_style_text_font(popup_text, &map_text_14, 0);
+    lv_obj_set_width(popup_text, 364);
+    lv_obj_set_pos(popup_text, 14, 39);
+    auto* close = button_with_label(popup_panel, 94, 34, "Stäng");
+    lv_obj_set_pos(close, 284, panel_height - 45);
+    lv_obj_add_event_cb(close, [](lv_event_t*) { close_popup(); }, LV_EVENT_CLICKED, nullptr);
+    style_popup();
+    return true;
+}
+
+struct Nearby {
+    const Marker* marker = nullptr;
+    size_t count = 0;
+};
+
+Nearby nearby_marker(const Marker* after = nullptr) {
+    Nearby result;
+    const auto distance = [](const Marker& marker) {
+        const auto dx = marker.x - tap_point.x, dy = marker.y - tap_point.y;
+        return dx * dx + dy * dy;
+    };
+    const auto before = [&](const Marker* a, const Marker* b) {
+        const auto da = distance(*a), db = distance(*b);
+        return da < db || (da == db && a < b);
+    };
+    const Marker* first = nullptr;
+    for (size_t i = 0; i < markers_used; ++i) {
+        const auto* marker = &markers[i];
+        if (marker->x < 0 || marker->x >= width || marker->y < 0 || marker->y >= meshmon::Viewport::height ||
+            distance(*marker) > 18 * 18) continue;
+        ++result.count;
+        if (!first || before(marker, first)) first = marker;
+        if (after && before(after, marker) && (!result.marker || before(marker, result.marker))) result.marker = marker;
+    }
+    if (!result.marker) result.marker = first;
+    return result;
+}
+
+void format_age(char (&text)[32], uint32_t seconds) {
+    const auto amount = seconds < 60 ? seconds : seconds < 3600 ? seconds / 60 : seconds < 86400 ? seconds / 3600 : seconds / 86400;
+    const char* unit = seconds < 60 ? "s" : seconds < 3600 ? "min" : seconds < 86400 ? "h" : "d";
+    std::snprintf(text, sizeof text, "%" PRIu32 " %s sedan", amount, unit);
+}
+
+void update_node_popup(uint32_t now_s) {
+    if (!selected_marker || popup_updated_s == now_s) return;
+    popup_updated_s = now_s;
+    const auto& marker = *selected_marker;
+    const auto& node = *marker.node;
+    constexpr const char* roles[]{"Okänd", "Companion", "Repeater", "Room", "Sensor"};
+    char position[50] = "okänd", activity[32] = "okänd", reception[32] = "okänd";
+    char rssi[20] = "okänd", snr[20] = "okänd";
+    if (node.location) std::snprintf(position, sizeof position, "%.5f, %.5f", node.location->lat, node.location->lon);
+    const auto utc = std::time(nullptr);
+    const bool advert = !marker.activity_s && node.advert_time >= 1577836800 && utc >= node.advert_time;
+    if (marker.activity_s) format_age(activity, now_s - std::min(now_s, marker.activity_s));
+    else if (advert) format_age(activity, static_cast<uint32_t>(utc - node.advert_time));
+    if (marker.signal_s) format_age(reception, now_s - std::min(now_s, marker.signal_s));
+    if (marker.signal.rssi != meshmon::Signal::unknown) std::snprintf(rssi, sizeof rssi, "%.1f dBm", marker.signal.rssi / 10.0);
+    if (marker.signal.snr != meshmon::Signal::unknown) std::snprintf(snr, sizeof snr, "%.1f dB", marker.signal.snr / 10.0);
+    char content[320];
+    std::snprintf(content, sizeof content,
+                  "%s\nPosition: %s\n%s: %s\nPublik nyckel\n%.32s\n%.32s\nMottagning på noden: %s\nRSSI %s    SNR %s",
+                  roles[static_cast<size_t>(node.role)], position, advert ? "Senaste ADVERT" : "Aktivitet",
+                  activity, node.key.c_str(), node.key.c_str() + 32, reception, rssi, snr);
+    const char* name = node.name.empty() ? "Namnlös nod" : node.name.c_str();
+    if (std::strcmp(lv_label_get_text(popup_title), name)) lv_label_set_text(popup_title, name);
+    if (std::strcmp(lv_label_get_text(popup_text), content)) lv_label_set_text(popup_text, content);
+}
+
+void open_node(meshmon::Point point) {
+    tap_point = point;
+    const auto hit = nearby_marker();
+    if (!hit.marker || !create_popup("Nod", 244)) return;
+    selected_marker = hit.marker;
+    if (hit.count > 1) {
+        auto* next = button_with_label(popup_panel, 105, 34, "Nästa nod");
+        lv_obj_set_pos(next, 14, 199);
+        lv_obj_add_event_cb(next, [](lv_event_t*) {
+            if (const auto* marker = nearby_marker(selected_marker).marker) selected_marker = marker;
+            popup_updated_s = 0;
+        }, LV_EVENT_CLICKED, nullptr);
+    }
+    update_node_popup(static_cast<uint32_t>(esp_timer_get_time() / 1'000'000) + 1);
+    memory("node panel open");
+}
+
+void apply_theme() {
+    const auto& colors = ui_palette();
+    lv_obj_set_style_bg_color(status_bar, lv_color_hex(colors.panel), 0);
+    if (!map_ready) lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(colors.panel), 0);
+    for (auto* label : {region_label, wifi_label, mqtt_label, reports_label, events_label, attribution}) {
+        lv_obj_set_style_text_color(label, lv_color_hex(colors.text), 0);
+    }
+    for (auto* button : navigation_controls) if (button) style_button(button);
+    style_popup();
+    if (map_ready) {
+        navigation_started_us = esp_timer_get_time();
+        traffic_view.navigate(view);
+    }
+}
+
+void open_settings() {
+    if (!create_popup("Kartinställningar", 206)) return;
+    const auto add = [](const char* text, int y, lv_event_cb_t action) {
+        auto* control = button_with_label(popup_panel, 364, 33, text);
+        lv_obj_set_pos(control, 14, y);
+        lv_obj_add_event_cb(control, action, LV_EVENT_CLICKED, nullptr);
+        return control;
+    };
+    const auto theme_name = [] { return view_settings::dark() ? "Tema: Mörkt" : "Tema: Ljust"; };
+    auto* theme = add(theme_name(), 38, [](lv_event_t*) {
+        if (view_settings::save_theme(!view_settings::dark())) {
+            lv_label_set_text_static(theme_label, view_settings::dark() ? "Tema: Mörkt" : "Tema: Ljust");
+            apply_theme();
+        } else lv_label_set_text_static(popup_text, "Kunde inte spara temat");
+    });
+    theme_label = lv_obj_get_child(theme, 0);
+    add("Spara aktuellt utsnitt som hem", 78, [](lv_event_t*) {
+        lv_label_set_text_static(popup_text, view_settings::save_home(view) ? "Hemposition sparad" : "Sparning misslyckades");
+    });
+    add("Återställ ursprunglig hemposition", 118, [](lv_event_t*) {
+        if (view_settings::reset_home()) {
+            requested_view = view_settings::home();
+            view_pending = map_ready;
+            lv_label_set_text_static(popup_text, "Hemposition återställd");
+        } else lv_label_set_text_static(popup_text, "Återställning misslyckades");
+    });
+    lv_obj_set_pos(popup_text, 14, 170);
+    lv_obj_set_width(popup_text, 250);
+    lv_label_set_text_static(popup_text, "");
+    memory("settings panel open");
 }
 
 void update_maintenance_address() {
@@ -761,7 +1034,9 @@ void restore_detail_map() {
 
 extern "C" void app_main() {
     diagnostics::load();
-    ESP_LOGI(tag, "MeshCore Live Monitor v0.4 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
+    view_settings::load();
+    view = requested_view = view_settings::home();
+    ESP_LOGI(tag, "MeshCore Live Monitor v0.5 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
     memory("boot");
     init_display();
     memory("display");
@@ -815,6 +1090,7 @@ extern "C" void app_main() {
         const auto now = esp_timer_get_time() / 1000;
         traffic.expire(now);
         refresh_markers();
+        update_node_popup(static_cast<uint32_t>(now / 1000) + 1);
         update_status(status, traffic.stats().events);
         render_traffic(now, status);
         if (traffic_view.navigating() || view_pending) vTaskDelay(1);

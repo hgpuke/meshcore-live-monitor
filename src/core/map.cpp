@@ -124,9 +124,18 @@ void Viewport::reset() {
     scale_ = 0.056;
 }
 
+bool Viewport::restore(Point center, double scale) {
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(scale) ||
+        center.x < 0 || center.x > world_size || center.y < 0 || center.y > world_size ||
+        scale < min_scale || scale > max_scale) return false;
+    center_ = center;
+    scale_ = scale;
+    return true;  // A saved view may be the original, intentionally unclamped overview.
+}
+
 void Viewport::zoom(double factor, Point anchor) {
     const auto before = world(anchor);
-    scale_ = std::clamp(scale_ * factor, 0.046, max_scale);
+    scale_ = std::clamp(scale_ * factor, min_scale, max_scale);
     const auto after = world(anchor);
     center_.x += before.x - after.x;
     center_.y += before.y - after.y;

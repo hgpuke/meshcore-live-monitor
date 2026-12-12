@@ -12,10 +12,11 @@ bool ordered(MapPoint a, MapPoint b) {
     return a.x < b.x || (a.x == b.x && a.y < b.y);
 }
 
-bool index_allocation_fits(size_t bytes) {
-    constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    return heap_caps_get_largest_free_block(caps) >= bytes &&
-           heap_caps_get_free_size(caps) >= bytes + 12 * 1024;
+bool index_allocation_fits(size_t bytes, size_t* heap_needed) {
+    if (!bytes || (heap_caps_get_largest_free_block(internal) >= bytes &&
+                   heap_caps_get_free_size(internal) >= bytes + 12 * 1024)) return true;
+    if (heap_needed) *heap_needed = bytes;
+    return false;
 }
 
 template<class Groups>
@@ -26,11 +27,11 @@ void collect_vertices(const Groups& groups, std::vector<MapPoint>& vertices) {
 }
 
 template<class Sources, class Indices, class Vertices>
-bool index_shapes(Sources& sources, Indices& indices, const Vertices& vertices) {
+bool index_shapes(Sources& sources, Indices& indices, const Vertices& vertices, size_t* heap_needed) {
     for (size_t group = 0; group < sources.size(); ++group) {
         auto& source = sources[group];
         auto& indexed = indices[group];
-        if (!index_allocation_fits(source.size() * sizeof(typename Indices::value_type::value_type))) return false;
+        if (!index_allocation_fits(source.size() * sizeof(typename Indices::value_type::value_type), heap_needed)) return false;
         indexed.reserve(source.size());
         for (const auto& shape : source) {
             typename Indices::value_type::value_type ids;
@@ -78,12 +79,12 @@ void fill_triangle(Pixel a, Pixel b, Pixel c, const lv_area_t& clip, Span span, 
 }
 } // namespace
 
-bool StripMap::load(MapData& map, bool detail) {
+bool StripMap::load(MapData& map, bool detail, size_t* heap_needed) {
     std::vector<MapPoint> points;
     size_t count = 0;
     for (const auto& group : map.fill) count += group.size() * 3;
     for (const auto& group : map.roads) count += group.size() * 2;
-    if (!index_allocation_fits(count * sizeof(MapPoint))) return false;
+    if (!index_allocation_fits(count * sizeof(MapPoint), heap_needed)) return false;
     points.reserve(count);
     collect_vertices(map.fill, points);
     collect_vertices(map.roads, points);
@@ -92,7 +93,7 @@ bool StripMap::load(MapData& map, bool detail) {
         return a.x == b.x && a.y == b.y;
     }), points.end());
     if (points.size() > size_t{UINT16_MAX} + 1) return false;
-    if (!index_allocation_fits(points.size() * sizeof(Vertex))) return false;
+    if (!index_allocation_fits(points.size() * sizeof(Vertex), heap_needed)) return false;
 
     detail_ = detail;
     west_ = map.west;
@@ -102,7 +103,7 @@ bool StripMap::load(MapData& map, bool detail) {
     vertices_.reserve(points.size());
     for (const auto point : points) vertices_.push_back({point, {}});
     std::vector<MapPoint>{}.swap(points);
-    return index_shapes(map.fill, fill_, vertices_) && index_shapes(map.roads, roads_, vertices_);
+    return index_shapes(map.fill, fill_, vertices_, heap_needed) && index_shapes(map.roads, roads_, vertices_, heap_needed);
 }
 
 void StripMap::project(const Viewport& view) {

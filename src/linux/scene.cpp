@@ -41,9 +41,9 @@ constexpr Palette dark_palette{
     dark_base_map,
     0x101b25, 0x52636c, 0xf6f9fa, 0xd7e3e7, 0xa2b4be, 0x0a1219,
     dark_nodes, 0x406d63,
-    0x0a1219, 0xafc2d7,
+    dark_outline, dark_planned,
     0x1d4e41, 0x314d67, 0xffd385, 0x94f0c4, 0xffb4a9,
-    0xff9500,
+    dark_packet,
 };
 
 int px(double value) { return static_cast<int>(std::lround(value)); }

@@ -22,10 +22,16 @@ struct Packet {
     bool flood() const { return route == Route::Flood || route == Route::TransportFlood; }
 };
 
+struct Signal {
+    static constexpr int16_t unknown = INT16_MIN;
+    int16_t rssi = unknown, snr = unknown; // Tenths of dBm and dB, respectively.
+};
+
 struct Observation {
     Packet packet;
     std::string observer;
     Direction direction = Direction::Unknown;
+    Signal signal;
 };
 
 std::optional<Packet> decode(std::string_view raw);

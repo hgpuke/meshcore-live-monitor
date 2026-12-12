@@ -168,7 +168,17 @@ std::optional<Observation> packet_report(std::string_view topic, std::string_vie
         // Some bridges log the pre-forward raw frame with the post-forward TX length.
         if (std::isnan(wire_length) || wire_length == raw.size() / 2) observed = Direction::Tx;
     }
-    return Observation{std::move(*packet), observer_key(topic, value), observed};
+    Signal signal;
+    if (observed == Direction::Rx) {
+        const auto metric = [&](const char* upper, const char* lower, double minimum, double maximum) {
+            double measurement = number_field(value, upper);
+            if (!std::isfinite(measurement)) measurement = number_field(value, lower);
+            if (!std::isfinite(measurement) || measurement < minimum || measurement > maximum) return Signal::unknown;
+            return static_cast<int16_t>(std::lround(measurement * 10));
+        };
+        signal = {metric("RSSI", "rssi", -200, 30), metric("SNR", "snr", -100, 100)};
+    }
+    return Observation{std::move(*packet), observer_key(topic, value), observed, signal};
 }
 
 void registry_report(Registry& registry, std::string_view topic, std::string_view payload) {

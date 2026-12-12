@@ -10,8 +10,8 @@ bool matches(const Node* node, const std::string& prefix) {
 }
 } // namespace
 
-Traffic::Traffic(Registry& registry, Listener listener, Limits limits)
-    : registry_(registry), listener_(std::move(listener)), limits_(limits),
+Traffic::Traffic(Registry& registry, Listener listener, Limits limits, ActivityListener activity)
+    : registry_(registry), listener_(std::move(listener)), activity_(activity), limits_(limits),
       registry_revision_(registry.revision()) {}
 
 bool Traffic::PairOrder::operator()(const Pair& a, const Pair& b) const {
@@ -60,6 +60,11 @@ void Traffic::observe(Observation report, int64_t time_ms) {
     }
     if (!report.observer.empty()) registry_.update({report.observer, {}, Role::Unknown, {}}, true);
     auto* observer = registry_.get(report.observer);
+    if (activity_) {
+        const auto* sender = registry_.get(report.packet.sender_key);
+        if (sender && sender != observer) activity_(*sender, time_ms, nullptr);
+        if (observer) activity_(*observer, time_ms, report.direction == Direction::Rx ? &report.signal : nullptr);
+    }
     Frame frame{std::move(report.packet.hops), report.packet.hop_width, report.direction, observer};
     auto it = std::find_if(events_.rbegin(), events_.rend(), [&](const Event& event) {
         return event.packet.hash == report.packet.hash && event.packet.flood() == report.packet.flood();
@@ -104,7 +109,7 @@ void Traffic::refresh(Event& event) {
         const auto it = claims.find(pair);
         if (it == claims.end()) {
             if (claims.size() >= limits_.links) {
-                ++stats_.link_capacity_drops;
+                ++stats_.route_claim_drops;
                 if (evidence == Evidence::Remaining) return;
                 const auto plan = std::find_if(claims.begin(), claims.end(), [](const auto& entry) {
                     return entry.second.evidence == Evidence::Remaining;
@@ -237,7 +242,9 @@ void Traffic::refresh(Event& event) {
             listener_({event.id, pair.first, pair.second, event.packet.type, old.evidence, old.order, Change::Removed});
         }
     }
-    for (const auto& [pair, claim] : claims) {
+    for (auto it = claims.begin(); it != claims.end();) {
+        const auto candidate = it++;
+        const auto& [pair, claim] = *candidate;
         const auto existing = event.current.find(pair);
         if (existing != event.current.end() && existing->second.evidence == claim.evidence) continue;
         if (claim.evidence == Evidence::Remaining) {
@@ -248,7 +255,14 @@ void Traffic::refresh(Event& event) {
         const bool observed = event.delivered.find(pair) == event.delivered.end();
         if (observed) {
             if (event.delivered.size() >= limits_.links) {
-                ++stats_.link_capacity_drops;
+                ++stats_.route_delivered_drops;
+                // Record only published claims. A published plan that cannot be
+                // promoted still has to be withdrawn from the listener.
+                if (existing != event.current.end()) {
+                    const auto old = existing->second;
+                    listener_({event.id, pair.first, pair.second, event.packet.type, old.evidence, old.order, Change::Removed});
+                }
+                claims.erase(candidate);
                 continue;
             }
             event.delivered.emplace(pair, claim);
