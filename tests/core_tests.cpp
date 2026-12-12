@@ -223,6 +223,37 @@ void chat_and_route_budget_tests() {
     CHECK(reports.size() == 2 && reports[0].first && !reports[1].first);
     CHECK(reports[0].event == reports[1].event && reports[0].hops == 17);
 }
+
+void compact_reconstruction_budget_tests() {
+    Registry registry;
+    for (const auto* prefix : {"aa", "bb", "cc"}) {
+        registry.update({key(prefix), prefix, Role::Repeater, position(58, 15)});
+    }
+    std::vector<Result> output;
+    Traffic traffic(registry, [&](const Link& link) {
+        output.push_back({link.from->key.substr(0, 2), link.to->key.substr(0, 2),
+                          link.change, link.evidence, link.event});
+    }, {6, 2, 12, 16, 1});
+    const auto send = [&](const char* raw, const char* observer, Direction direction) {
+        const auto packet = decode(raw);
+        CHECK(packet.has_value());
+        traffic.observe({*packet, key(observer), direction}, 0);
+    };
+    send("1500112233", "aa", Direction::Tx);
+    send("1500112233", "bb", Direction::Rx); // Shared zero-hop path fits in one byte.
+    send("1500112233", "bb", Direction::Rx); // A retained duplicate takes no space.
+    CHECK(output.size() == 1 && output[0].from == "aa" && output[0].to == "bb");
+    CHECK(output[0].evidence == Evidence::Verified && traffic.stats().frame_capacity_drops == 0);
+    send("1500112233", "cc", Direction::Rx);
+    CHECK(output.size() == 1 && traffic.stats().frame_capacity_drops == 1);
+    send("1500112233", "cc", Direction::Rx);
+    CHECK(traffic.stats().frame_capacity_drops == 2);
+
+    traffic.reset();
+    send("1500112233", "aa", Direction::Tx);
+    send("1501aa112233", "bb", Direction::Rx); // Slot available, packed path budget exhausted.
+    CHECK(traffic.stats().frame_capacity_drops == 1 && traffic.stats().hop_capacity_drops == 0);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -233,5 +264,6 @@ int main(int argc, char** argv) {
     registry_tests(argv[1]);
     traffic_tests();
     chat_and_route_budget_tests();
+    compact_reconstruction_budget_tests();
     std::cout << "core tests passed\n";
 }

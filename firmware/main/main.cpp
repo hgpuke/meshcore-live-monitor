@@ -88,15 +88,30 @@ void record_report(const meshmon::Observation& report, uint64_t event, bool firs
 }
 meshmon::Traffic traffic{registry, [](const meshmon::Link& link) {
     traffic_view.on_link(link, view, esp_timer_get_time() / 1000);
-}, {6, 4, 12, 16}, record_activity, record_report};
+}, {6, 32, 32, 16, 512}, record_activity, record_report};
+
+void sample_main_stack(const char* phase) {
+    static_assert(sizeof(StackType_t) == 1, "The stack high-water mark is logged in bytes");
+    if (!diagnostics::enabled()) return;
+    static unsigned lowest = UINT32_MAX;
+    const auto unused = unsigned(uxTaskGetStackHighWaterMark(nullptr));
+    if (unused < lowest) {
+        lowest = unused;
+        DIAG_LOG("Main stack minimum: phase=%s unused=%u B", phase, unused);
+    }
+}
 
 void drain_live() {
-    for (int i = 0; i < 4 && live::drain_one(traffic); ++i) {
+    int processed = 0;
+    for (; processed < 4 && live::drain_one(traffic); ++processed) {
         if (history::batch_ready()) {
+            sample_main_stack("MQTT ingest");
             monitor_ui::refresh_latest_chat();
             history::flush_due(esp_timer_get_time() / 1000, true);
+            sample_main_stack("chat and history flush");
         }
     }
+    if (processed) sample_main_stack("MQTT ingest");
     monitor_ui::refresh_latest_chat();
 }
 
@@ -547,7 +562,7 @@ void render_traffic(int64_t now, live::Status status) {
                  " redraws=%" PRIu32 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
                  stats.links, stats.route_claim_drops, stats.route_delivered_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
         DIAG_LOG("Monitor: frame_rejections=%" PRIu64 " event_evictions=%" PRIu64
-                 " visual_rejections=%" PRIu32 " sd_errors=%" PRIu32 " main_stack_unused_min=%u",
+                 " visual_rejections=%" PRIu32 " sd_errors=%" PRIu32 " main_stack_unused_min=%u B",
                  stats.frame_capacity_drops, stats.event_evictions, traffic_view.capacity_drops(), history::failures(),
                  unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         DIAG_LOG("Route excluded: hop_limit=%" PRIu64 " unknown_endpoint=%" PRIu64 " missing_position=%" PRIu64,
@@ -1030,6 +1045,7 @@ void refresh_nodes_if_due() {
     }
 
     const bool updated = node_refresh::refresh(registry);
+    sample_main_stack("CoreScope HTTPS and import");
     memory("CoreScope refresh finished");
     if (region_released) {
         map_ready = load_map();
@@ -1079,6 +1095,7 @@ extern "C" void app_main() {
     const auto sd = mount_sd();
     sd_ready = sd == ESP_OK;
     init_touch(sd_ready, lcd_bl);
+    sample_main_stack("display, SD and touch init");
     memory("touch");
     history::start(sd_ready);
     create_main_root();
@@ -1093,6 +1110,7 @@ extern "C" void app_main() {
         if (map_ready) project_map();
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
         const bool nodes_ready = node_refresh::load_cache(registry);
+        sample_main_stack("map and node cache");
         if (nodes_ready) {
             ESP_LOGI(tag, "Loaded %s: %zu nodes", node_refresh::cache, registry.nodes().size());
         } else {
@@ -1102,11 +1120,13 @@ extern "C" void app_main() {
         show(map_ready ? map_credit() : "Could not read lpi.lpm");
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
+    sample_main_stack("first frame");
 
     live::start();
     while (true) {
         if (!maintenance_panel) drain_live();
         lv_timer_handler();
+        sample_main_stack("LVGL timer");
         if (maintenance_requested) {
             maintenance_requested = false;
             if (maintenance_panel) close_maintenance();
@@ -1146,6 +1166,7 @@ extern "C" void app_main() {
         }
         render_traffic(now, status);
         history::flush_due(now);
+        sample_main_stack("view, render and history");
         if (traffic_view.navigating() || view_pending) vTaskDelay(1);
         else delay_ms(20);
     }

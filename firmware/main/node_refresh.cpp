@@ -192,7 +192,7 @@ bool fetch(size_t offset, int64_t deadline) {
     bool ok = length >= 0 && length <= int64_t(max_body) && status == 200;
     FILE* file = ok ? std::fopen(download, "wb") : nullptr;
     ok = file != nullptr;
-    char block[1024];
+    char block[512];
     size_t bytes = 0;
     while (ok && esp_timer_get_time() < deadline) {
         const int received = esp_http_client_read(client, block, sizeof block);

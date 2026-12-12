@@ -54,7 +54,7 @@ struct Message {
     int64_t time_ms;
 };
 std::array<Message, queue_size> messages;
-// The MQTT task publishes complete slots, and the app releases each slot before decoding it.
+// The MQTT task publishes complete slots. The app releases a slot once its JSON has been read.
 std::atomic<uint32_t> written{0}, read{0};
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
@@ -459,12 +459,14 @@ Status poll() {
 bool drain_one(meshmon::Traffic& traffic) {
     const auto index = read.load(std::memory_order_relaxed);
     if (index == written.load(std::memory_order_acquire)) return false;
-    const auto message = messages[index % queue_size];
-    read.store(index + 1, std::memory_order_release);
+    const auto& message = messages[index % queue_size];
     const std::string_view topic{message.topic.data(), message.topic_size};
     const std::string_view payload{message.payload.data(), message.payload_size};
-    if (!traffic.ingest(topic, payload, message.time_ms))
-        log_packet_discard(topic, payload, "json-or-wire", message.time_ms);
+    traffic.ingest(topic, payload, message.time_ms, [](auto received_topic, auto received_payload, auto time_ms, bool valid) {
+        if (!valid) log_packet_discard(received_topic, received_payload, "json-or-wire", time_ms);
+        // Only the app writes read. Avoid an atomic read-modify-write.
+        read.store(read.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    });
     return true;
 }
 

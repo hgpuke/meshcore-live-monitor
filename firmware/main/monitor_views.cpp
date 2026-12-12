@@ -8,6 +8,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <memory>
@@ -420,46 +421,57 @@ void reset_content() {
     charts = {};
 }
 
+void format_signal(char (&text)[24], int16_t value, const char* unit) {
+    if (value == meshmon::Signal::unknown) return;
+    const auto magnitude = std::abs(int(value));
+    std::snprintf(text, sizeof text, "%s%d.%d %s", value < 0 ? "-" : "", magnitude / 10, magnitude % 10, unit);
+}
+
 void fill_packet_detail(const meshmon::Registry& registry, bool raw) {
     history::PacketRow row{};
     if (!history::packet(selected, row)) { lv_label_set_text_static(body, "Posten har roterats bort"); return; }
-    char time[28];
+    char time[28], text[824];
     timestamp(time, row.utc, true);
     if (raw) {
-        char text[824];
-        int used = std::snprintf(text, sizeof text, "%s · %u byte\n", time, row.bytes);
+        constexpr char digits[] = "0123456789ABCDEF";
+        const auto n = std::snprintf(text, sizeof text, "%s · %u byte\n", time, row.bytes);
+        if (n < 0 || size_t(n) + row.bytes * 3 >= sizeof text) return;
+        auto* out = text + n;
         for (size_t i = 0; i < row.bytes; ++i) {
-            used += std::snprintf(text + used, sizeof text - used, "%02X%c", row.raw[i], i % 16 == 15 ? '\n' : ' ');
+            *out++ = digits[row.raw[i] >> 4];
+            *out++ = digits[row.raw[i] & 15];
+            *out++ = i % 16 == 15 ? '\n' : ' ';
         }
-        lv_label_set_text(body, text);
-        return;
+        *out = 0;
+    } else {
+        const auto wire = meshmon::wire_path(row.raw.data(), row.bytes);
+        char sender[60], observer[60], hash[17], rssi[24] = "okänd", snr[24] = "okänd";
+        station(sender, sizeof sender, registry, row.sender.data(), row.sender_bytes);
+        station(observer, sizeof observer, registry, row.observer.data(), row.has_observer ? 32 : 0);
+        hex(hash, row.hash.data(), row.hash.size());
+        format_signal(rssi, row.signal.rssi, "dBm");
+        format_signal(snr, row.signal.snr, "dB");
+        const auto n = std::snprintf(text, sizeof text,
+            "%s\n%s · %u byte · %s\nHändelse %08" PRIx32 "/%" PRIu32 " · %s\nHash %s\nAvsändare: %s\nObservatör: %s (%s)\nRSSI %s    SNR %s\n%s: ",
+            time, types[row.type], row.bytes, routes[row.route & 3], row.boot, row.event,
+            row.first ? "första observation" : "ytterligare observation", hash, sender, observer,
+            directions[std::min<unsigned>(row.direction, 2)], rssi, snr,
+            row.type == 9 ? "TRACE" : (row.route < 2 ? "Observerad väg" : "Återstående väg"));
+        if (n < 0 || size_t(n) >= sizeof text) return;
+        auto used = size_t(n);
+        if (wire && wire->hops && row.type != 9) {
+            for (size_t i = 0; i < wire->hops; ++i) {
+                const size_t needed = wire->hop_width * 2 + (i ? 3 : 0);
+                if (needed >= sizeof text - used) break;
+                if (i) {
+                    std::memcpy(text + used, " > ", 3);
+                    used += 3;
+                }
+                hex(text + used, row.raw.data() + wire->path_offset + wire->hop_width * i, wire->hop_width);
+                used += wire->hop_width * 2;
+            }
+        } else std::snprintf(text + used, sizeof text - used, "%s", row.type == 9 ? "fältet bär SNR-värden" : "–");
     }
-    const auto wire = meshmon::wire_path(row.raw.data(), row.bytes);
-    char path[316] = "–";
-    size_t used = 0;
-    if (wire && wire->hops && row.type != 9) {
-        for (size_t i = 0; i < wire->hops; ++i) {
-            char prefix[7];
-            hex(prefix, row.raw.data() + wire->path_offset + wire->hop_width * i, wire->hop_width);
-            const auto n = std::snprintf(path + used, sizeof path - used, "%s%s", i ? " > " : "", prefix);
-            if (n < 0 || size_t(n) >= sizeof path - used) break;
-            used += n;
-        }
-    }
-    char sender[60], observer[60], hash[17], rssi[24] = "okänd", snr[24] = "okänd";
-    station(sender, sizeof sender, registry, row.sender.data(), row.sender_bytes);
-    station(observer, sizeof observer, registry, row.observer.data(), row.has_observer ? 32 : 0);
-    hex(hash, row.hash.data(), row.hash.size());
-    if (row.signal.rssi != meshmon::Signal::unknown) std::snprintf(rssi, sizeof rssi, "%.1f dBm", row.signal.rssi / 10.0);
-    if (row.signal.snr != meshmon::Signal::unknown) std::snprintf(snr, sizeof snr, "%.1f dB", row.signal.snr / 10.0);
-    char text[708];
-    std::snprintf(text, sizeof text,
-        "%s\n%s · %u byte · %s\nHändelse %08" PRIx32 "/%" PRIu32 " · %s\nHash %s\nAvsändare: %s\nObservatör: %s (%s)\nRSSI %s    SNR %s\n%s: %s",
-        time, types[row.type], row.bytes, routes[row.route & 3], row.boot, row.event,
-        row.first ? "första observation" : "ytterligare observation", hash, sender, observer,
-        directions[std::min<unsigned>(row.direction, 2)], rssi, snr,
-        row.type == 9 ? "TRACE" : (row.route < 2 ? "Observerad väg" : "Återstående väg"),
-        row.type == 9 ? "fältet bär SNR-värden" : path);
     lv_label_set_text(body, text);
 }
 
