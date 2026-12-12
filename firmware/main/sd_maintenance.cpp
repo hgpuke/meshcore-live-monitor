@@ -2,6 +2,7 @@
 #include "core/json_fields.hpp"
 #include "map_library.hpp"
 #include "memory.hpp"
+#include "strip_map.hpp"
 
 #include "esp_http_server.h"
 #include "esp_rom_crc.h"
@@ -10,9 +11,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cinttypes>
 #include <cstdio>
 #include <dirent.h>
 #include <fstream>
+#include <new>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -90,7 +93,12 @@ bool replace(const char* path, const char* temp, const char* backup) {
 
 bool checksum(const char* path, map_library::FileInfo expected) {
     FILE* file = std::fopen(path, "rb");
-    if (!file) return false;
+    if (!file) {
+        const int error = errno;
+        if (error == ENOENT) ESP_LOGW(tag, "SD map package missing file: %s", path);
+        else ESP_LOGW(tag, "SD map package cannot open %s: errno=%d", path, error);
+        return false;
+    }
     uint32_t size = 0, crc = 0;
     while (accepting && size < expected.size) {
         const auto got = std::fread(io_block, 1, std::min<size_t>(sizeof io_block, expected.size - size), file);
@@ -98,34 +106,96 @@ bool checksum(const char* path, map_library::FileInfo expected) {
         size += got;
         crc = esp_rom_crc32_le(crc, reinterpret_cast<const uint8_t*>(io_block), got);
     }
-    const bool ok = accepting && size == expected.size && std::fgetc(file) == EOF && !std::ferror(file) && crc == expected.crc;
+    const bool extra = accepting && size == expected.size && std::fgetc(file) != EOF;
+    const bool io_error = std::ferror(file);
     std::fclose(file);
-    return ok;
+    if (!accepting) {
+        ESP_LOGW(tag, "SD map validation cancelled: %s", path);
+    } else if (io_error) {
+        ESP_LOGW(tag, "SD map package read error: %s", path);
+    } else if (size != expected.size || extra) {
+        ESP_LOGW(tag, "SD map package size mismatch for %s: read=%" PRIu32 "%s expected=%" PRIu32,
+                 path, size, extra ? "+" : "", expected.size);
+    } else if (crc != expected.crc) {
+        ESP_LOGW(tag, "SD map package CRC mismatch for %s: actual=%08" PRIx32 " expected=%08" PRIx32,
+                 path, crc, expected.crc);
+    } else {
+        return true;
+    }
+    return false;
+}
+
+bool validate_map(std::istream& file, const char* path, meshmon::MapData::Size& size) {
+    if (!file) {
+        const int error = errno;
+        if (error == ENOENT) ESP_LOGW(tag, "SD map package missing file: %s", path);
+        else ESP_LOGW(tag, "SD map cannot open %s: errno=%d", path, error);
+        return false;
+    }
+    meshmon::MapData::Invalid failure;
+    if (meshmon::MapData::validate(file, size, nullptr, &failure)) return true;
+    ESP_LOGW(tag, "SD map %s: %s", path,
+             failure == meshmon::MapData::Invalid::format ? "unsupported map format or extension" : "invalid map data");
+    return false;
+}
+
+bool probe_region(std::istream& file, const char* path, const meshmon::MapData::Size& size) {
+    meshmon::MapData candidate;
+    StripMap raster;
+    return raster.load_region(file, path, size, candidate);
 }
 
 bool validate_library(char slot, const char* temp) {
-    map_library::Reader library(temp);
-    if (!library.valid()) return false;
+    meshmon::MapData::Size regional_size{};
     char path[path_capacity];
-    std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::license);
-    if (!checksum(path, library.license_info())) return false;
-    std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::regional);
-    if (!checksum(path, library.regional_info())) return false;
     {
-        std::ifstream file(path, std::ios::binary);
-        meshmon::MapData::Size size{};
-        if (!meshmon::MapData::validate(file, size) || !map_fits(size)) return false;
+        map_library::Reader library(temp);
+        if (!library.valid()) {
+            ESP_LOGW(tag, "SD map manifest invalid header: %s", temp);
+            return false;
+        }
+        std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::license);
+        if (!checksum(path, library.license_info())) return false;
+        std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::regional);
+        if (!checksum(path, library.regional_info())) return false;
+        {
+            std::ifstream file(path, std::ios::binary);
+            if (!validate_map(file, path, regional_size)) return false;
+        }
+        map_library::Sheet sheet;
+        size_t rows = 0;
+        while (accepting && library.next(sheet)) {
+            ++rows;
+            std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, sheet.name);
+            if (!checksum(path, sheet.file)) return false;
+            std::ifstream file(path, std::ios::binary);
+            meshmon::MapData::Size size{};
+            if (!validate_map(file, path, size)) return false;
+            const std::array<uint32_t, 4> bounds{sheet.west, sheet.north, sheet.east, sheet.south};
+            if (size.bounds != bounds) {
+                ESP_LOGW(tag, "SD map manifest bounds mismatch for %s: row=%zu", path, rows + 1);
+                return false;
+            }
+        }
+        if (!accepting) {
+            ESP_LOGW(tag, "SD map validation cancelled: %s", temp);
+            return false;
+        }
+        if (!library.complete()) {
+            ESP_LOGW(tag, "SD map manifest invalid entries or trailing data: %s validated=%zu expected=%zu",
+                     temp, rows, library.count());
+            return false;
+        }
     }
-    map_library::Sheet sheet;
-    while (accepting && library.next(sheet)) {
-        std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, sheet.name);
-        if (!checksum(path, sheet.file)) return false;
-        std::ifstream file(path, std::ios::binary);
-        meshmon::MapData::Size size{};
-        const std::array<uint32_t, 4> bounds{sheet.west, sheet.north, sheet.east, sheet.south};
-        if (!meshmon::MapData::validate(file, size) || size.bounds != bounds) return false;
+    // Close the manifest and all sheets before checking the actual regional
+    // allocations. Leave the currently active map and its SD slot intact.
+    std::snprintf(path, sizeof path, "%s/%c/%s", maps, slot, map_library::regional);
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        ESP_LOGW(tag, "SD map cannot reopen %s: errno=%d", path, errno);
+        return false;
     }
-    return accepting && library.complete();
+    return probe_region(file, path, regional_size);
 }
 
 bool activate_library(char slot) {
@@ -144,10 +214,13 @@ bool activate_library(char slot) {
 bool valid_file(File type, const char* path, const char* temp) {
     if (type == File::License) return true;
     std::ifstream file(temp, std::ios::binary);
-    if (!file) return false;
-    if (type == File::Manifest) return meshmon::Json::accept(file);
+    if (type == File::Manifest) {
+        if (file && meshmon::Json::accept(file)) return true;
+        ESP_LOGW(tag, "SD map manifest invalid or unreadable: %s", temp);
+        return false;
+    }
     meshmon::MapData::Size size{};
-    return meshmon::MapData::validate(file, size) && (!active_map(path) || map_fits(size));
+    return validate_map(file, temp, size) && (!active_map(path) || probe_region(file, temp, size));
 }
 
 constexpr char page_start[] = R"HTML(<!doctype html><html lang="sv"><meta charset="utf-8">
@@ -397,7 +470,14 @@ esp_err_t upload(httpd_req_t* request) {
                       : fail(request, "500 Internal Server Error", "Fel vid skrivning till SD-kortet.");
     }
 
-    if (!(type == File::Library ? validate_library(slot, temp) : valid_file(type, path, temp))) {
+    bool valid = false;
+    try {
+        valid = type == File::Library ? validate_library(slot, temp) : valid_file(type, path, temp);
+    } catch (const std::bad_alloc&) {
+        ESP_LOGW(tag, "SD map validation allocation failed for %s: free=%zu largest=%zu", temp,
+                 heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
+    }
+    if (!valid) {
         std::remove(temp);
         return fail(request, "400 Bad Request", "Filen ar ogiltig, paketet ar ofullstandigt eller kartan ryms inte i minnet.");
     }
@@ -406,6 +486,7 @@ esp_err_t upload(httpd_req_t* request) {
         return fail(request, "500 Internal Server Error", "Kunde inte ersatta filen.");
     }
     if (type == File::Library && !activate_library(slot)) {
+        ESP_LOGW(tag, "SD map package could not activate slot %c", slot);
         return fail(request, "500 Internal Server Error", "Kunde inte aktivera paketet. Tidigare paket finns kvar.");
     }
     if (type == File::Library || (!slot && (type == File::Map || type == File::Manifest))) replaced_map = true;
@@ -414,14 +495,6 @@ esp_err_t upload(httpd_req_t* request) {
     return httpd_resp_sendstr(request, "Filen sparades.");
 }
 } // namespace
-
-bool map_fits(const meshmon::MapData::Size& size) {
-    constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    // Worst case for the input geometry, the index build and unique projected vertices.
-    const size_t total = size.point_refs * 18 + size.places * 128 + 12 * 1024;
-    const size_t largest = size.point_refs * 8 + 512;
-    return heap_caps_get_free_size(caps) >= total && heap_caps_get_largest_free_block(caps) >= largest;
-}
 
 void recover_map(const char* path) {
     char backup[path_capacity + 5];

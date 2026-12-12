@@ -147,3 +147,27 @@ fyra befintliga testerna passerade och Replay med ny karta gav 127 rapporter,
 Kontrollera färger och förankring, särskilt vid kust, och jämför
 `projection_us`, `geometry_us` och heap i diagnostiken på FNK0114S.
 Publiceringspaketet i `dist/v1.0-beta/` väntar på godkännandet.
+
+## Slutvalidering av SD-kartpaket
+
+Det giltiga tätortspaketet kunde avvisas av regionkartans gamla
+minnesuppskattning. Med 111 ortnamn krävde den 75 906 B ledigt och 22 472 B
+sammanhängande, mot 65 026 B ledigt för den äldre regionkartan. Samma
+geometri har 2 745 punktreferenser men bara 1 051 unika punkter. De
+verkliga geometri- och indexallokeringarna ligger kring 46 kB inklusive
+12 KiB arbetsreserv, före filbuffertar och allokerarens overhead.
+
+SD-hanteraren kontrollerar alla manifestreferenser, storlekar, CRC och
+LPM2-data. Därefter provladdas regionkartan med samma stegvisa kontroll som
+vid faktisk kartinläsning. Den befintliga 12 KiB-reserven behålls och A/B
+aktiveras först när alla kontroller lyckats. Seriell logg skiljer på
+manifestfel, saknad fil, storlek eller CRC, inkompatibelt format,
+ogiltiga kartdata och misslyckad minneskontroll eller allokering.
+
+Värdprovet körde själva uppladdningshanteraren med simulerad heap. Det
+reproducerade den gamla firmwarens avslag av provpaketet, verifierade
+att föregående slot skyddades vid negativa fall och aktiverade provpaketet
+med den nya koden. Firmware byggd och alla fyra befintliga tester godkända.
+Flasha från `build-fnk0114s-urban` och ladda upp samma paket från
+`build-urban-maps/ostergotland/`. Exakt ledigt heap vid det tidigare
+hårdvaruavslaget är okänt.

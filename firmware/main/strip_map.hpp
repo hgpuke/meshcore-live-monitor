@@ -5,6 +5,7 @@
 class StripMap {
 public:
     bool load(meshmon::MapData& map, bool detail = false, size_t* heap_needed = nullptr);
+    bool load_region(std::istream& file, const char* path, const meshmon::MapData::Size& size, meshmon::MapData& map);
     void project(const meshmon::Viewport& view);
     void draw(lv_layer_t* layer, const meshmon::BaseMapPalette& palette, const meshmon::UrbanMap& urban) const;
 

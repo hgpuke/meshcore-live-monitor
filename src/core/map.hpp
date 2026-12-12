@@ -39,11 +39,14 @@ struct MapData {
     std::streamoff urban_offset = 0;
     struct Size {
         size_t point_refs = 0, places = 0;
+        size_t long_place_names = 0;
         std::array<size_t, 5> shapes{};
         std::array<uint32_t, 4> bounds{};
         std::streamoff urban_offset = 0;
     };
-    static bool validate(std::istream& stream, Size& size, const MapWindow* window = nullptr);
+    enum class Invalid { data, format };
+    static bool validate(std::istream& stream, Size& size, const MapWindow* window = nullptr,
+                         Invalid* failure = nullptr);
     bool load(std::istream& stream);
     bool load_window(std::istream& stream, const MapWindow& window, const Size& size);
 };

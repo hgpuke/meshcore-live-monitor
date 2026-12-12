@@ -45,9 +45,13 @@ struct Settlement {
 class UrbanReader {
 public:
     explicit UrbanReader(std::istream& stream) : stream_(stream) {}
-    bool header() {
+    bool header(MapData::Invalid* failure = nullptr) {
         char magic[4];
-        if (!stream_.read(magic, sizeof magic) || std::string_view(magic, sizeof magic) != "URB1") return false;
+        if (!stream_.read(magic, sizeof magic)) return false;
+        if (std::string_view(magic, sizeof magic) != "URB1") {
+            if (failure) *failure = MapData::Invalid::format;
+            return false;
+        }
         count = read_le(stream_, 2);
         return stream_ && count && count <= UrbanMap::max_areas;
     }
@@ -70,9 +74,9 @@ private:
     size_t total_ = 0;
 };
 
-bool validate_urban(std::istream& stream, const MapData& map) {
+bool validate_urban(std::istream& stream, const MapData& map, MapData::Invalid* failure) {
     UrbanReader reader(stream);
-    if (!reader.header()) return false;
+    if (!reader.header(failure)) return false;
     for (size_t i = 0; i < reader.count; ++i) {
         Settlement area;
         if (!reader.next(area, map)) return false;
@@ -87,10 +91,16 @@ bool validate_urban(std::istream& stream, const MapData& map) {
 }
 
 bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
-              const MapWindow* window = nullptr, const MapData::Size* measured = nullptr) {
+              const MapWindow* window = nullptr, const MapData::Size* measured = nullptr,
+              MapData::Invalid* failure = nullptr) {
+    if (failure) *failure = MapData::Invalid::data;
     char magic[4]{};
     stream.read(magic, sizeof magic);
-    if (!stream || std::string_view(magic, sizeof magic) != "LPM2") return false;
+    if (!stream) return false;
+    if (std::string_view(magic, sizeof magic) != "LPM2") {
+        if (failure) *failure = MapData::Invalid::format;
+        return false;
+    }
     MapData next;
     next.west = read_le(stream, 4);
     next.north = read_le(stream, 4);
@@ -161,6 +171,7 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
         if (!stream.read(name, length)) return false;
         if (!intersects(place.point.x, place.point.y, place.point.x, place.point.y)) continue;
         if (++selected.places > place_capacity) return false;
+        selected.long_place_names += length > place.name.capacity();
         if (result) {
             place.name.assign(name, length);
             next.places.push_back(std::move(place));
@@ -169,7 +180,7 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
     if (stream.peek() != std::char_traits<char>::eof()) {
         next.urban_offset = stream.tellg();
         if (next.urban_offset <= 0) return false;
-        if (measured ? next.urban_offset != measured->urban_offset : !validate_urban(stream, next)) return false;
+        if (measured ? next.urban_offset != measured->urban_offset : !validate_urban(stream, next, failure)) return false;
     } else if (stream.bad() || urban_labels || (measured && measured->urban_offset)) return false;
     selected.urban_offset = next.urban_offset;
     if (result) *result = std::move(next);
@@ -178,8 +189,8 @@ bool read_map(std::istream& stream, MapData* result, MapData::Size* size,
 }
 } // namespace
 
-bool MapData::validate(std::istream& stream, Size& size, const MapWindow* window) {
-    return read_map(stream, nullptr, &size, window);
+bool MapData::validate(std::istream& stream, Size& size, const MapWindow* window, Invalid* failure) {
+    return read_map(stream, nullptr, &size, window, nullptr, failure);
 }
 bool MapData::load(std::istream& stream) { return read_map(stream, this, nullptr); }
 bool MapData::load_window(std::istream& stream, const MapWindow& window, const Size& size) {

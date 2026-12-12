@@ -5,17 +5,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <istream>
+#include <new>
 
 using namespace meshmon;
 
 namespace {
+constexpr size_t render_reserve = 12 * 1024;
+
 bool ordered(MapPoint a, MapPoint b) {
     return a.x < b.x || (a.x == b.x && a.y < b.y);
 }
 
 bool index_allocation_fits(size_t bytes, size_t* heap_needed) {
     if (!bytes || (heap_caps_get_largest_free_block(internal) >= bytes &&
-                   heap_caps_get_free_size(internal) >= bytes + 12 * 1024)) return true;
+                   heap_caps_get_free_size(internal) >= bytes + render_reserve)) return true;
     if (heap_needed) *heap_needed = bytes;
     return false;
 }
@@ -50,6 +54,45 @@ bool index_shapes(Sources& sources, Indices& indices, const Vertices& vertices, 
 }
 
 } // namespace
+
+bool StripMap::load_region(std::istream& file, const char* path, const MapData::Size& size, MapData& map) try {
+    const size_t places = size.places * sizeof(Place);
+    const size_t names = size.long_place_names * 64; // LPM2 limits names to 63 bytes plus NUL.
+    const size_t required = size.point_refs * sizeof(MapPoint) + places + names + render_reserve;
+    size_t block = std::max(places, names ? size_t{64} : 0);
+    for (size_t group = 0; group < size.shapes.size(); ++group) {
+        block = std::max(block, size.shapes[group] * (group < map.fill.size() ? 3 : 2) * sizeof(MapPoint));
+    }
+    const size_t free = heap_caps_get_free_size(internal), largest = heap_caps_get_largest_free_block(internal);
+    if (free < required || largest < block) {
+        ESP_LOGW(tag, "Regional map insufficient heap for %s: free=%zu/%zu largest=%zu/%zu",
+                 path, free, required, largest, block);
+        return false;
+    }
+    file.clear();
+    file.seekg(0);
+    if (!map.load(file)) {
+        ESP_LOGW(tag, "Regional map invalid data on load: %s", path);
+        return false;
+    }
+    // Measure each real index allocation with the input already in memory.
+    // In particular, projected vertices are stored once per unique point.
+    size_t index_bytes = 0;
+    if (load(map, false, &index_bytes)) return true;
+    if (index_bytes) {
+        ESP_LOGW(tag, "Regional map insufficient heap while building index for %s: request=%zu reserve=%zu "
+                      "free_after=%zu largest_after=%zu",
+                 path, index_bytes, render_reserve, heap_caps_get_free_size(internal),
+                 heap_caps_get_largest_free_block(internal));
+    } else {
+        ESP_LOGW(tag, "Regional map exceeds index range: %s", path);
+    }
+    return false;
+} catch (const std::bad_alloc&) {
+    ESP_LOGW(tag, "Regional map allocation failed for %s: free=%zu largest=%zu", path,
+             heap_caps_get_free_size(internal), heap_caps_get_largest_free_block(internal));
+    return false;
+}
 
 bool StripMap::load(MapData& map, bool detail, size_t* heap_needed) {
     std::vector<MapPoint> points;

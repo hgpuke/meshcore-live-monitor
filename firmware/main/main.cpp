@@ -345,23 +345,9 @@ bool load_map() {
                 if (!size.urban_offset) continue;
                 tried_packaged_urban = true;
             }
-            if (!sd_maintenance::map_fits(size)) {
-                ESP_LOGW(tag, "Insufficient heap for regional map: %s", path);
-                continue;
-            }
-            file.clear();
-            file.seekg(0);
             meshmon::MapData next_map;
             StripMap next_strip;
-            if (!next_map.load(file)) {
-                ESP_LOGW(tag, "Regional map could not be read after validation: %s", path);
-                continue;
-            }
-            size_t index_bytes = 0;
-            if (!next_strip.load(next_map, false, &index_bytes)) {
-                ESP_LOGW(tag, "%s: %s", index_bytes ? "Insufficient heap for regional index" : "Invalid regional index", path);
-                continue;
-            }
+            if (!next_strip.load_region(file, path, size, next_map)) continue;
             map = std::move(next_map);
             strip_map = std::move(next_strip);
             urban_map.release();
