@@ -41,6 +41,9 @@ installation guides cover the browser flash tool in desktop Chrome or Edge.
 The combined first-install image includes the bootloader and partition table. [Installation in English](docs/INSTALL.en.md) ·
 [Installation på svenska](docs/INSTALL.sv.md)
 
+For daily use, see the [English user guide](docs/USER_GUIDE.en.md) ·
+[Användarhandledning på svenska](docs/USER_GUIDE.sv.md).
+
 ## Architecture and development
 
 The shared C++ core decodes packets, groups receiver observations, and

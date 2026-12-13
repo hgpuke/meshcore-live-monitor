@@ -5,6 +5,9 @@ access on a 2.4 GHz Wi-Fi network. This is the only verified board model.
 You can install it with downloaded files and a flash tool. No ESP-IDF or
 programming is required.
 
+See the [user guide](USER_GUIDE.en.md) for the map, chat, packet monitor,
+statistics and settings.
+
 ## Download and verify
 
 Get `meshcore-live-monitor-v1.0-beta-fnk0114s.bin`, the `-sd.zip` archive
