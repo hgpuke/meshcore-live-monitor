@@ -115,9 +115,9 @@ void check_linear_fade(const Frame& baseline, const Frame& full, const Frame& cu
           "s, maximum error=" + std::to_string(max_error));
 }
 
-lv_area_t trace_area(Viewport& view, const Link& link) {
-    const auto a = view.screen(web_mercator(*link.from->location));
-    const auto b = view.screen(web_mercator(*link.to->location));
+lv_area_t trace_area(Viewport& view, const Link& link, const Registry& registry) {
+    const auto a = view.screen(web_mercator(*registry.location(link.from)));
+    const auto b = view.screen(web_mercator(*registry.location(link.to)));
     constexpr int margin = 14;
     return {std::max(0, int(std::floor(std::min(a.x, b.x))) - margin),
             std::max(0, int(std::floor(std::min(a.y, b.y))) - margin),
@@ -170,7 +170,7 @@ void verify_trace(Display& display, const MapData& map, const std::filesystem::p
     traffic.ingest(msg.topic, msg.payload, msg.time_ms);
     check(traffic.stats().links == 1 && received.from && received.to, name + " must deliver exactly one link");
     Viewport view;
-    auto region = trace_area(view, received);
+    auto region = trace_area(view, received, registry);
     // Capture the same trace at full opacity without the separate packet animation.
     scene.clear();
     Link reference = received;
@@ -220,12 +220,12 @@ void verify_trace(Display& display, const MapData& map, const std::filesystem::p
     now += 4'000;
     scene.clear();
 
-    const auto anchor = view.screen(web_mercator(*received.from->location));
+    const auto anchor = view.screen(web_mercator(*registry.location(received.from)));
     scene.zoom(2.0, anchor);
     view.zoom(2.0, anchor);
     scene.pan(-40, 30);
     view.pan(-40, 30);
-    region = trace_area(view, received);
+    region = trace_area(view, received, registry);
     const Frame moved_baseline = display.render(scene, ++now, traffic.stats());
     traffic.reset();
     traffic.ingest(msg.topic, msg.payload, msg.time_ms);

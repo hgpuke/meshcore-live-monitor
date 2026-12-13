@@ -47,7 +47,7 @@ private:
     const MapData& map_;
     const std::string map_path_;
     UrbanMap urban_;
-    const Node* selected_ = nullptr;
+    NodeId selected_ = 0;
     Viewport view_;
     std::deque<Trail> paths_;
     std::deque<Trace> traces_;

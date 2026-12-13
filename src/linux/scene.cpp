@@ -170,7 +170,7 @@ void Scene::reset() {
 void Scene::clear() {
     paths_.clear();
     traces_.clear();
-    selected_ = nullptr;
+    selected_ = 0;
     lv_obj_invalidate(map_object_);
 }
 void Scene::pan(double x, double y) {
@@ -191,15 +191,17 @@ void Scene::toggle_theme() {
 }
 
 void Scene::select(Point cursor) {
-    selected_ = nullptr;
+    selected_ = 0;
     double distance = 9;
-    for (const auto& [key, node] : registry_.nodes()) {
-        if (!node.location) continue;
-        const auto p = view_.screen(web_mercator(*node.location));
+    for (size_t i = 1; i <= registry_.size(); ++i) {
+        const auto id = NodeId(i);
+        const auto location = registry_.location(id);
+        if (!location) continue;
+        const auto p = view_.screen(web_mercator(*location));
         const double d = std::hypot(cursor.x - p.x, cursor.y - p.y);
         if (d < distance) {
             distance = d;
-            selected_ = &node;
+            selected_ = id;
         }
     }
     lv_obj_invalidate(map_object_);
@@ -245,7 +247,7 @@ void Scene::update_trace(const Link& link, int64_t now_ms) {
         if (same_observation) trace->link.evidence = link.evidence;
         return;
     }
-    if (!link.from->location || !link.to->location) return;
+    if (!registry_.location(link.from) || !registry_.location(link.to)) return;
     Link refreshed = link;
     if (trace != traces_.end()) {
         if (now_ms - trace->last_activity_ms < trace_lifetime_ms) refreshed.type = trace->link.type;
@@ -254,7 +256,7 @@ void Scene::update_trace(const Link& link, int64_t now_ms) {
         ++traces_created_;
     }
     if (traces_.size() == max_traces) traces_.pop_front();
-    traces_.push_back({refreshed, web_mercator(*link.from->location), web_mercator(*link.to->location), now_ms});
+    traces_.push_back({refreshed, web_mercator(*registry_.location(link.from)), web_mercator(*registry_.location(link.to)), now_ms});
 }
 
 void Scene::frame(int64_t now_ms, SourceState state, bool live, const TrafficStats& stats) {
@@ -325,9 +327,9 @@ void Scene::draw_map(lv_layer_t* layer) {
         for (const auto& trail : paths_) {
             if (trail.link.evidence != kind) continue;
             const auto age = time_ms_ - trail.start_ms;
-            if (age < 0 || !trail.link.from->location || !trail.link.to->location) continue;
-            const auto p1 = view_.screen(web_mercator(*trail.link.from->location));
-            const auto p2 = view_.screen(web_mercator(*trail.link.to->location));
+            if (age < 0 || !registry_.location(trail.link.from) || !registry_.location(trail.link.to)) continue;
+            const auto p1 = view_.screen(web_mercator(*registry_.location(trail.link.from)));
+            const auto p2 = view_.screen(web_mercator(*registry_.location(trail.link.to)));
             const auto color = packet_color(theme);
             draw_active_link(layer, p1, p2, kind, age, color, theme.link_outline, theme.planned);
             if (kind != Evidence::Remaining && age <= flight_time) {
@@ -336,14 +338,15 @@ void Scene::draw_map(lv_layer_t* layer) {
         }
     }
 
-    std::array<lv_area_t, Registry::capacity> markers{};
-    size_t marker_count = 0;
-    for (const auto& [key, node] : registry_.nodes()) {
-        if (!node.location) continue;
-        const auto p = view_.screen(web_mercator(*node.location));
-        const int radius = draw_map_node(layer, p, node.role, theme.nodes);
+    std::vector<lv_area_t> markers;
+    for (size_t i = 1; i <= registry_.size(); ++i) {
+        const auto id = NodeId(i);
+        const auto location = registry_.location(id);
+        if (!location) continue;
+        const auto p = view_.screen(web_mercator(*location));
+        const int radius = draw_map_node(layer, p, registry_.role(id), theme.nodes);
         if (!radius) continue;
-        markers[marker_count++] = {px(p.x) - radius, px(p.y) - radius, px(p.x) + radius, px(p.y) + radius};
+        markers.push_back( {px(p.x) - radius, px(p.y) - radius, px(p.x) + radius, px(p.y) + radius});
     }
     for (size_t i = 0; i < pulse_count; ++i) {
         const auto& pulse = pulses[i];
@@ -363,7 +366,7 @@ void Scene::draw_map(lv_layer_t* layer) {
     placed[placed_count++] = controls;
     placed[placed_count++] = {7, 266, std::max(50, scale_right), H - 1};
     placed[placed_count++] = attribution;
-    if (selected_ && selected_->location) placed[placed_count++] = selection;
+    if (selected_ && registry_.location(selected_)) placed[placed_count++] = selection;
 
     for (const auto& place : map_.places) {
         if (place.tier >= 3 || (place.tier == 2 && !zoomed)) continue;
@@ -382,7 +385,7 @@ void Scene::draw_map(lv_layer_t* layer) {
             {x - width / 2, y + gap + 6}, {x - width / 2, y - height - gap - 6},
         };
         std::optional<lv_area_t> best;
-        auto fewest = marker_count + 1;
+        auto fewest = markers.size() + 1;
         const size_t position_count = place.urban ? 4 : std::size(positions);
         for (size_t i = 0; i < position_count; ++i) {
             const auto pos = positions[i];
@@ -391,7 +394,7 @@ void Scene::draw_map(lv_layer_t* layer) {
             if (std::any_of(placed.begin(), placed.begin() + placed_count,
                             [&](const auto& other) { return overlaps(area, other, 3); })) continue;
             const auto count = static_cast<size_t>(std::count_if(
-                markers.begin(), markers.begin() + marker_count,
+                markers.begin(), markers.end(),
                 [&](const auto& marker) { return overlaps(area, marker, 2); }));
             if (count < fewest) {
                 best = area;
@@ -402,7 +405,7 @@ void Scene::draw_map(lv_layer_t* layer) {
         if (!best || placed_count == placed.size()) continue;
         placed[placed_count++] = *best;
         const lv_area_t origin{x, y, x, y};
-        if (!place.urban && std::none_of(markers.begin(), markers.begin() + marker_count,
+        if (!place.urban && std::none_of(markers.begin(), markers.end(),
                          [&](const auto& marker) { return overlaps(origin, marker, 2); })) {
             dot(layer, p, 1, theme.muted);
         }
@@ -428,12 +431,12 @@ void Scene::draw_map(lv_layer_t* layer) {
          map_.urban_offset ? "Natural Earth · SCB" : "Natural Earth",
          theme.muted, LV_TEXT_ALIGN_RIGHT);
 
-    if (selected_ && selected_->location) {
-        const auto p = view_.screen(web_mercator(*selected_->location));
+    if (selected_ && registry_.location(selected_)) {
+        const auto p = view_.screen(web_mercator(*registry_.location(selected_)));
         dot(layer, p, 6, theme.nodes.outline);
         dot(layer, p, 5, 0xf6f9fa);
         dot(layer, p, 2, theme.selected);
-        const auto name = selected_->name.empty() ? selected_->key.substr(0, 12) : selected_->name;
+        const auto name = registry_.name(selected_).empty() ? registry_.key(selected_).substr(0, 12) : std::string(registry_.name(selected_));
         rect(layer, selection.x1, selection.y1, lv_area_get_width(&selection), lv_area_get_height(&selection),
              theme.panel, 255, 4, theme.border);
         text(layer, place_text, selection.x1 + 6, selection.y1 + 4, lv_area_get_width(&selection) - 12,

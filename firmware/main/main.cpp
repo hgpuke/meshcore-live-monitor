@@ -80,11 +80,11 @@ bool view_pending = false;
 int64_t navigation_started_us = 0;
 int64_t detail_restore_at = 0;
 
-constexpr size_t node_limit = 144;
-meshmon::Registry registry{node_limit};
-TrafficView traffic_view;
+constexpr size_t node_edit_budget = 32;
+meshmon::Registry registry{node_edit_budget, node_refresh::partition_bytes, node_refresh::can_grow};
+TrafficView traffic_view{registry};
 meshmon::MonitorStats summary;
-void record_activity(const meshmon::Node& node, int64_t time_ms, const meshmon::Signal* signal);
+void record_activity(meshmon::NodeId node, int64_t time_ms, const meshmon::Signal* signal);
 void record_report(const meshmon::Observation& report, uint64_t event, bool first, int64_t time_ms) {
     registry.count_report(report.observer);
     if (first) summary.event(report.packet.type);
@@ -105,6 +105,8 @@ void sample_main_stack(const char* phase) {
     }
 }
 
+int64_t last_mqtt_ingest_us = 0;
+
 void drain_live() {
     int processed = 0;
     for (; processed < 4 && live::drain_one(traffic); ++processed) {
@@ -115,21 +117,25 @@ void drain_live() {
             sample_main_stack("chat and history flush");
         }
     }
-    if (processed) sample_main_stack("MQTT ingest");
+    if (processed) {
+        last_mqtt_ingest_us = esp_timer_get_time();
+        sample_main_stack("MQTT ingest");
+    }
     monitor_ui::refresh_latest_chat();
 }
 
 
 struct Marker {
-    const meshmon::Node* node;
-    float x, y;
-    meshmon::Role role;
-    uint32_t activity_s = 0, signal_s = 0;
-    meshmon::Signal signal{};
-    meshmon::Point point() const { return {x, y}; }
+    meshmon::NodeId node = 0;
+    int16_t x = 0, y = 0;
+    meshmon::Role role{};
+    meshmon::Point point() const { return {double(x), double(y)}; }
+    bool operator==(const Marker& other) const {
+        return node == other.node && x == other.x && y == other.y && role == other.role;
+    }
 };
-std::array<Marker, node_limit> markers;
-size_t markers_used = 0;
+std::vector<Marker> markers;
+bool markers_cached = false;
 uint32_t map_pixels_sent = 0;
 
 struct RenderTiming {
@@ -166,7 +172,7 @@ lv_obj_t* popup = nullptr;
 lv_obj_t* popup_panel = nullptr;
 lv_obj_t* popup_title = nullptr;
 lv_obj_t* popup_text = nullptr;
-const Marker* selected_marker = nullptr;
+meshmon::NodeId selected_marker = 0;
 meshmon::Point tap_point{};
 uint32_t popup_updated_s = 0;
 
@@ -364,42 +370,72 @@ bool load_map() {
     return false;
 }
 
-void refresh_markers(bool reproject = false) {
-    static uint64_t revision = 0;
-    if (!reproject && revision == registry.revision()) return;
-    revision = registry.revision();
-    for (const auto& [key, node] : registry.nodes()) {
-        if (!node.location) continue;
-        const auto point = view.screen(meshmon::web_mercator(*node.location));
-        const float x = point.x, y = point.y;
-        const auto end = markers.begin() + markers_used;
-        const auto marker = std::find_if(markers.begin(), end, [&](const Marker& old) { return old.node == &node; });
-        if (marker == end) {
-            markers[markers_used++] = {&node, x, y, node.role};
-        } else {
-            if (marker->x == x && marker->y == y && marker->role == node.role) continue;
-            if (!reproject) traffic_view.damage_marker(marker->point());
-            marker->x = x;
-            marker->y = y;
-            marker->role = node.role;
+std::optional<Marker> visible_marker(meshmon::NodeId id) {
+    const auto location = registry.location(id);
+    if (!location) return {};
+    const auto point = view.screen(meshmon::web_mercator(*location));
+    constexpr int margin = 6;
+    if (point.x < -margin || point.y < -margin || point.x > width + margin || point.y > height + margin) return {};
+    return Marker{id, int16_t(std::lround(point.x)), int16_t(std::lround(point.y)), registry.role(id)};
+}
+
+template<class Visit>
+void for_visible_marker(Visit visit) {
+    if (markers_cached) {
+        for (const auto& marker : markers) visit(marker);
+    } else {
+        for (size_t i = 1; i <= registry.size(); ++i) {
+            if (const auto marker = visible_marker(meshmon::NodeId(i))) visit(*marker);
         }
-        if (!reproject) traffic_view.damage_marker(point);
     }
 }
 
-void record_activity(const meshmon::Node& node, int64_t time_ms, const meshmon::Signal* signal) {
-    if (!node.location) return;
-    refresh_markers();
-    const auto end = markers.begin() + markers_used;
-    const auto marker = std::find_if(markers.begin(), end, [&](const Marker& item) { return item.node == &node; });
-    if (marker == end) return;
-    const auto timestamp = static_cast<uint32_t>(time_ms / 1000) + 1;
-    marker->activity_s = timestamp;
-    if (signal && (signal->rssi != meshmon::Signal::unknown || signal->snr != meshmon::Signal::unknown)) {
-        marker->signal = *signal;
-        marker->signal_s = timestamp;
+void refresh_markers(bool reproject = false) {
+    static uint64_t revision = 0;
+    if (active_view != View::Map || (!reproject && revision == registry.revision())) return;
+    revision = registry.revision();
+
+    size_t count = 0;
+    for (size_t i = 1; i <= registry.size(); ++i) count += visible_marker(meshmon::NodeId(i)).has_value();
+    if (reproject && count * 2 < markers.capacity()) std::vector<Marker>().swap(markers);
+    if (count > markers.capacity()) {
+        try {
+            if (node_refresh::can_grow(count * sizeof(Marker))) markers.reserve(count);
+        } catch (const std::bad_alloc&) {}
+    }
+    if (count > markers.capacity()) {
+        if (markers_cached) ESP_LOGW(tag, "Node marker cache unavailable; projecting visible nodes during draw");
+        std::vector<Marker>().swap(markers);
+        markers_cached = false;
+        if (!reproject) traffic_view.navigate(view);
+        return;
     }
 
+    const bool previously_cached = markers_cached;
+    const auto previous_count = markers.size();
+    if (count > previous_count) markers.resize(count);
+    size_t at = 0;
+    for (size_t i = 1; i <= registry.size(); ++i) {
+        const auto marker = visible_marker(meshmon::NodeId(i));
+        if (!marker) continue;
+        if (!reproject && !(markers[at] == *marker)) {
+            if (at < previous_count) traffic_view.damage_marker(markers[at].point());
+            traffic_view.damage_marker(marker->point());
+        }
+        markers[at++] = *marker;
+    }
+    if (!reproject) {
+        for (size_t i = count; i < previous_count; ++i) traffic_view.damage_marker(markers[i].point());
+        if (!previously_cached) traffic_view.navigate(view);
+    }
+    markers.resize(count);
+    markers_cached = true;
+}
+
+void record_activity(meshmon::NodeId node, int64_t time_ms, const meshmon::Signal* signal) {
+    if (!registry.location(node)) return;
+    registry.record_activity(node, uint32_t(time_ms / 1000) + 1,
+                             signal ? &signal->rssi : nullptr, signal ? &signal->snr : nullptr);
 }
 
 void apply_navigation() {
@@ -565,7 +601,7 @@ void render_traffic(int64_t now, live::Status status) {
                  " queue_full=%" PRIu32 " oversized=%" PRIu32 " malformed=%" PRIu32
                  " interrupted=%" PRIu32 " queue_peak=%" PRIu32 " rejected=%" PRIu64 " nodes=%zu",
                  status.reports, stats.events, status.filtered, status.queue_full, status.oversized,
-                 status.malformed, status.interrupted, status.queue_peak, stats.rejected, registry.nodes().size());
+                 status.malformed, status.interrupted, status.queue_peak, stats.rejected, registry.size());
         DIAG_LOG("Traffic detail: links=%" PRIu64 " route_claim_drops=%" PRIu64 " route_delivered_drops=%" PRIu64
                  " redraws=%" PRIu32 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
                  stats.links, stats.route_claim_drops, stats.route_delivered_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
@@ -769,9 +805,9 @@ void show(const char* map_status, bool first = true) {
         settlements_painted = true;
         measured.geometry_us += esp_timer_get_time() - geometry_start;
         traffic_view.draw_links(layer, dark);
-        for (size_t i = 0; i < markers_used; ++i) {
-            meshmon::draw_map_node(layer, markers[i].point(), markers[i].role, dark ? meshmon::dark_nodes : meshmon::light_nodes);
-        }
+        for_visible_marker([&](const Marker& marker) {
+            meshmon::draw_map_node(layer, marker.point(), marker.role, dark ? meshmon::dark_nodes : meshmon::light_nodes);
+        });
         traffic_view.draw_pulses(layer, dark);
         draw_places(layer);
     }, LV_EVENT_DRAW_MAIN, nullptr);
@@ -806,7 +842,7 @@ void close_popup() {
     if (!popup) return;
     auto* overlay = popup;
     popup = popup_panel = popup_title = popup_text = nullptr;
-    selected_marker = nullptr;
+    selected_marker = 0;
     popup_updated_s = 0;
     lv_obj_delete(overlay);
     memory("map panel closed");
@@ -828,6 +864,8 @@ void switch_main_view() {
         place_label_count = 0;
         details.release();
         urban_map.release();
+        std::vector<Marker>().swap(markers);
+        markers_cached = false;
     }
     active_view = requested_main;
     create_main_root();
@@ -895,30 +933,29 @@ bool create_popup(const char* title, int panel_height) {
 }
 
 struct Nearby {
-    const Marker* marker = nullptr;
+    meshmon::NodeId node = 0;
     size_t count = 0;
 };
 
-Nearby nearby_marker(const Marker* after = nullptr) {
+Nearby nearby_marker(meshmon::NodeId after = 0) {
     Nearby result;
     const auto distance = [](const Marker& marker) {
         const auto dx = marker.x - tap_point.x, dy = marker.y - tap_point.y;
         return dx * dx + dy * dy;
     };
-    const auto before = [&](const Marker* a, const Marker* b) {
-        const auto da = distance(*a), db = distance(*b);
-        return da < db || (da == db && a < b);
+    const auto before = [&](const Marker& a, const Marker& b) {
+        const auto da = distance(a), db = distance(b);
+        return da < db || (da == db && a.node < b.node);
     };
-    const Marker* first = nullptr;
-    for (size_t i = 0; i < markers_used; ++i) {
-        const auto* marker = &markers[i];
-        if (marker->x < 0 || marker->x >= width || marker->y < 0 || marker->y >= meshmon::Viewport::height ||
-            distance(*marker) > 18 * 18) continue;
+    const auto current = visible_marker(after);
+    Marker first, next;
+    for_visible_marker([&](const Marker& marker) {
+        if (marker.x < 0 || marker.x >= width || marker.y < 0 || marker.y >= height || distance(marker) > 18 * 18) return;
         ++result.count;
-        if (!first || before(marker, first)) first = marker;
-        if (after && before(after, marker) && (!result.marker || before(marker, result.marker))) result.marker = marker;
-    }
-    if (!result.marker) result.marker = first;
+        if (!first.node || before(marker, first)) first = marker;
+        if (current && before(*current, marker) && (!next.node || before(marker, next))) next = marker;
+    });
+    result.node = next.node ? next.node : first.node;
     return result;
 }
 
@@ -931,39 +968,45 @@ void format_age(char (&text)[32], uint32_t seconds) {
 void update_node_popup(uint32_t now_s) {
     if (!selected_marker || popup_updated_s == now_s) return;
     popup_updated_s = now_s;
-    const auto& marker = *selected_marker;
-    const auto& node = *marker.node;
+    const auto& state = registry.activity(selected_marker);
+    const auto location = registry.location(selected_marker);
+    const auto advert_time = registry.advert_time(selected_marker);
+    const auto key = registry.key(selected_marker);
+    if (key.empty()) return;
     constexpr const char* roles[]{"Okänd", "Companion", "Repeater", "Room", "Sensor"};
     char position[50] = "okänd", activity[32] = "okänd", reception[32] = "okänd";
     char rssi[20] = "okänd", snr[20] = "okänd";
-    if (node.location) std::snprintf(position, sizeof position, "%.5f, %.5f", node.location->lat, node.location->lon);
+    if (location) std::snprintf(position, sizeof position, "%.5f, %.5f", location->lat, location->lon);
     const auto utc = std::time(nullptr);
-    const bool advert = !marker.activity_s && node.advert_time >= 1577836800 && utc >= node.advert_time;
-    if (marker.activity_s) format_age(activity, now_s - std::min(now_s, marker.activity_s));
-    else if (advert) format_age(activity, static_cast<uint32_t>(utc - node.advert_time));
-    if (marker.signal_s) format_age(reception, now_s - std::min(now_s, marker.signal_s));
-    if (marker.signal.rssi != meshmon::Signal::unknown) std::snprintf(rssi, sizeof rssi, "%.1f dBm", marker.signal.rssi / 10.0);
-    if (marker.signal.snr != meshmon::Signal::unknown) std::snprintf(snr, sizeof snr, "%.1f dB", marker.signal.snr / 10.0);
+    const bool advert = !state.activity_s && advert_time >= 1577836800 && utc >= advert_time;
+    if (state.activity_s) format_age(activity, now_s - std::min(now_s, state.activity_s));
+    else if (advert) format_age(activity, static_cast<uint32_t>(utc - advert_time));
+    if (state.signal_s) format_age(reception, now_s - std::min(now_s, state.signal_s));
+    if (state.rssi != meshmon::Signal::unknown) std::snprintf(rssi, sizeof rssi, "%.1f dBm", state.rssi / 10.0);
+    if (state.snr != meshmon::Signal::unknown) std::snprintf(snr, sizeof snr, "%.1f dB", state.snr / 10.0);
     char content[320];
     std::snprintf(content, sizeof content,
                   "%s\nPosition: %s\n%s: %s\nPublik nyckel\n%.32s\n%.32s\nMottagning på noden: %s\nRSSI %s    SNR %s",
-                  roles[static_cast<size_t>(node.role)], position, advert ? "Senaste ADVERT" : "Aktivitet",
-                  activity, node.key.c_str(), node.key.c_str() + 32, reception, rssi, snr);
-    const char* name = node.name.empty() ? "Namnlös nod" : node.name.c_str();
-    if (std::strcmp(lv_label_get_text(popup_title), name)) lv_label_set_text(popup_title, name);
+                  roles[static_cast<size_t>(registry.role(selected_marker))], position, advert ? "Senaste ADVERT" : "Aktivitet",
+                  activity, key.c_str(), key.c_str() + 32, reception, rssi, snr);
+    const auto name = registry.name(selected_marker);
+    const auto title = name.empty() ? std::string_view("Namnlös nod") : name;
+    if (lv_label_get_text(popup_title) != title) {
+        lv_label_set_text_fmt(popup_title, "%.*s", int(title.size()), title.data());
+    }
     if (std::strcmp(lv_label_get_text(popup_text), content)) lv_label_set_text(popup_text, content);
 }
 
 void open_node(meshmon::Point point) {
     tap_point = point;
     const auto hit = nearby_marker();
-    if (!hit.marker || !create_popup("Nod", 244)) return;
-    selected_marker = hit.marker;
+    if (!hit.node || !create_popup("Nod", 244)) return;
+    selected_marker = hit.node;
     if (hit.count > 1) {
         auto* next = button_with_label(popup_panel, 105, 34, "Nästa nod");
         lv_obj_set_pos(next, 14, 199);
         lv_obj_add_event_cb(next, [](lv_event_t*) {
-            if (const auto* marker = nearby_marker(selected_marker).marker) selected_marker = marker;
+            if (const auto node = nearby_marker(selected_marker).node) selected_marker = node;
             popup_updated_s = 0;
         }, LV_EVENT_CLICKED, nullptr);
     }
@@ -1019,7 +1062,7 @@ void update_configuration(live::Status status) {
     std::snprintf(text, sizeof text, "LPI   %s   %s%s\n%s   %s   %s", status.wifi, status.mqtt,
                   live::tls_ready() ? "" : "   Tid ej synkad",
                   sd_ready ? "SD OK" : "SD saknas", map_ready ? "Karta OK" : "Kartfel",
-                  registry.nodes().empty() ? "Nodregister tomt" : "Nodregister OK");
+                  !registry.size() ? "Nodregister tomt" : "Nodregister OK");
     set_label(config_status, text);
     set_label(config_diagnostics, diagnostics::enabled() ? "Diagnostik: På" : "Diagnostik: Av");
 }
@@ -1193,18 +1236,18 @@ extern "C" void app_main() {
         show("SD mount failed");
     } else {
         memory("SD mounted");
+        const bool nodes_ready = node_refresh::load_cache(registry);
+        memory(nodes_ready ? "node registry imported" : "node registry failed");
         map_ready = load_map();
         details.read_manifest();
         if (map_ready) project_map();
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
-        const bool nodes_ready = node_refresh::load_cache(registry);
         sample_main_stack("map and node cache");
         if (nodes_ready) {
-            ESP_LOGI(tag, "Loaded %s: %zu nodes", node_refresh::cache, registry.nodes().size());
+            ESP_LOGI(tag, "Loaded %s: %zu nodes", node_refresh::cache, registry.size());
         } else {
             ESP_LOGW(tag, "Could not import %s", node_refresh::cache);
         }
-        memory(nodes_ready ? "node registry imported" : "node registry failed");
         show(map_ready ? map_credit() : "Could not read lpi.lpm");
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
@@ -1219,6 +1262,9 @@ extern "C" void app_main() {
             maintenance_requested = false;
             if (maintenance_panel) close_maintenance();
             else open_maintenance();
+        }
+        if (sd_ready && !maintenance_panel) {
+            node_refresh::maintain(registry, esp_timer_get_time() - last_mqtt_ingest_us >= 1'000'000);
         }
         refresh_nodes_if_due();
         const auto status = live::poll();

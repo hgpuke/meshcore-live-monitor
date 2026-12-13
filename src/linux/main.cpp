@@ -26,12 +26,15 @@ constexpr int H = 320;
 constexpr int buffer_rows = 24;
 volatile std::sig_atomic_t finished = false;
 
+constexpr char default_nodes[] = "captures/meshat-corescope-lpi.json";
+constexpr char default_node_cache[] = "data/nodes-lpi.mnr";
+
 struct Options {
     bool live = false, loop = false, refresh = false;
     double speed = 1, duration = 0;
     std::string capture = "captures/lpi-10min.jsonl";
-    std::string nodes = "captures/meshat-corescope-lpi.json";
-    std::string cache = "data/nodes-lpi.json";
+    std::string nodes = default_nodes;
+    std::string cache = default_node_cache;
     std::string map = "data/lpi.lpm";
     std::string screenshot;
     Broker broker;
@@ -179,26 +182,41 @@ bool import_file(Registry& registry, const std::string& path) {
     if (path.empty()) return false;
     std::error_code error;
     const auto length = std::filesystem::file_size(path, error);
-    if (error || length > 1024 * 1024) return false;
-    std::ifstream input(path);
+    if (error || length > node_file_size(UINT16_MAX)) return false;
+    std::ifstream input(path, std::ios::binary);
+    char magic[4];
+    if (input.read(magic, sizeof magic) && std::string_view(magic, sizeof magic) == "MNR1") {
+        input.seekg(0);
+        std::vector<uint8_t> bytes(length);
+        return input.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) && registry.import_binary(std::move(bytes));
+    }
+    input.clear();
+    input.seekg(0);
     return registry.import(input);
 }
 
 bool save_registry(const Registry& registry, const std::string& path) {
-    if (path.empty() || registry.nodes().empty()) return true;
+    if (path.empty() || !registry.size()) return true;
     const auto temporary = path + ".tmp." + std::to_string(getpid());
     std::error_code error;
     const auto directory = std::filesystem::path(path).parent_path();
     if (!directory.empty()) std::filesystem::create_directories(directory, error);
     if (error) return false;
-    {
+    bool saved;
+    if (std::filesystem::path(path).extension() == ".json") {
         std::ofstream stream(temporary);
         registry.write(stream);
         stream.close();
-        if (!stream) {
-            std::filesystem::remove(temporary, error);
-            return false;
-        }
+        saved = bool(stream);
+    } else {
+        FILE* file = std::fopen(temporary.c_str(), "w+b");
+        if (!file) return false;
+        saved = registry.write_binary(file);
+        saved = std::fclose(file) == 0 && saved;
+    }
+    if (!saved) {
+        std::filesystem::remove(temporary, error);
+        return false;
     }
     std::filesystem::rename(temporary, path, error);
     if (!error) return true;
@@ -208,8 +226,8 @@ bool save_registry(const Registry& registry, const std::string& path) {
 
 void summary(const Registry& registry, const TrafficStats& stats, size_t trails, uint64_t dropped) {
     size_t located = 0;
-    for (const auto& [key, node] : registry.nodes()) if (node.location) ++located;
-    std::cout << "nodes=" << registry.nodes().size() << " positioned=" << located
+    for (size_t i = 1; i <= registry.size(); ++i) if (registry.location(NodeId(i))) ++located;
+    std::cout << "nodes=" << registry.size() << " positioned=" << located
               << " reports=" << stats.reports << " events=" << stats.events << " links=" << stats.links
               << " ambiguous_events=" << stats.ambiguous_events << " rejected=" << stats.rejected
               << " hash_mismatches=" << stats.hash_mismatches << " dropped=" << dropped
@@ -218,8 +236,17 @@ void summary(const Registry& registry, const TrafficStats& stats, size_t trails,
 
 int run(const Options& config) {
     Registry registry;
-    const bool local = import_file(registry, config.nodes);
-    const bool saved = import_file(registry, config.cache);
+    bool local = false, saved = false;
+    if (config.cache == default_node_cache && config.nodes == default_nodes) {
+        saved = import_file(registry, config.cache);
+        if (!saved) {
+            local = import_file(registry, config.nodes);
+            saved = import_file(registry, "data/nodes-lpi.json");
+        }
+    } else {
+        local = import_file(registry, config.nodes);
+        saved = import_file(registry, config.cache);
+    }
     if (!local && !saved) std::cerr << "Inget lokalt nodregister kunde läsas. Väntar på noddata.\n";
 
     std::ifstream map_file(config.map, std::ios::binary);

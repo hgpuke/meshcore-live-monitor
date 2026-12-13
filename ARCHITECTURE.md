@@ -4,11 +4,20 @@
 
 ## Noder och paketvägar
 
-- Nodregistret använder fullständiga publika nycklar och prefix om 1–3 byte. CoreScope ger startdata. Signerade ADVERT uppdaterar metadata. Status kompletterar saknade uppgifter och grannrapporter tillför fullständiga nycklar. Saknad position och 0,0 räknas som okända. Nodcachen skrivs genom att ersätta filen med en färdig kopia.
+### Nodregister
+
+- ESP32 använder `/sdcard/nodes-lpi.mnr` som huvudkopia. Första starten importerar `nodes-lpi.json` radvis och lämnar originalet kvar. Linux läser samma MNR1-format och använder `data/nodes-lpi.mnr` som standardcache. JSON är fortfarande ett in- och exportformat.
+- MNR1 har en 64 B header och 142 B per nod, med 32-byte-nyckel, heltalsposition i grader × 10⁷, ADVERT-tid, roll och upp till 96 byte UTF-8-namn. Postens plats ger ett stabilt nod-ID. Ett sorterat tvåbyteindex per nod stöder binärsökning utan duplicerade nycklar. Header och registerinnehåll har varsin CRC. Prefix på 1–3 byte kontrolleras mot basen och ändringsbufferten. Okänd roll räknas som reläkandidat och saknad position kan aldrig lösa en kollision.
+- En minnesmappad läskopia ligger i flashpartitionen `nodes` på `0x310000` (320 KiB). Den uppdateras efter att SD-filen validerats och aktiverats. Oförändrade sektorer hoppas över, och headern skrivs sist. En ogiltig eller avbruten flashkopia byggs om från SD. Applikationens 3 MiB-partition och NVS behåller sina adresser och storlekar. Filformatet ryms för 2 275 noder i denna partition. Tillgänglig intern heap kan ge en tidigare gräns.
+- MQTT-ändringar syns direkt i en buffert med högst 32 ändrade poster. De skrivs i batcher till en CRC-skyddad SD-journal på högst 64 KiB. Journalen hör till en specifik SD-generation. Sammanfogning sker när bufferten börjar bli full och MQTT varit tyst minst en sekund, eller under ordinarie CoreScope-synk. CoreScope strömmas från paginerade SD-mellanlagringar och slås samman med befintliga poster utan att ändra deras ID. En utebliven eller nyare lokal ADVERT ersätts bara när källans tidsstämpel tillåter det. När resurserna tar slut loggas avvisade noduppdateringar och berörda prefix blir osäkra. Paketflödet och pakethistoriken fortsätter.
+- Dynamiska sessionstillstånd allokeras i block om 32 noder med 16 B per ID. Kartan cachelagrar bara markörerna inom utsnittet med marginal, 8 B per markör. När cacheallokeringen nekas kan vyn projicera under ritning. Markörcachen släpps när kartvyn lämnas. Trafikvägar och UI behåller nod-ID:n över en registeruppdatering. Pakethistoriken innehåller fortfarande publika nycklar.
+
+### Paketvägar
+
 - Pakettyp, routing, hopplängd och hash härleds från `raw`. Hashen är åtta byte av SHA-256 över typ och payload, med det särskilda längdfältet för TRACE. Vissa observatörer återger råpaketet före ett relähopp tillsammans med den rapporterade längden efter hoppet. En sådan TX-rapport kan fortfarande bidra med råpaketets väg.
 - Trafikmotorn samlar observationer under 20 sekunder från första rapporten för samma hash och routingfamilj. Flood lagrar observerade grenar. Direct använder den kvarvarande vägen och ett observerat suffix som stöd för slutsatser om förbrukade hopp. TRACE-ramar räknas medan SNR-fältet undantas från vägberäkning.
 - Verifierade länkar har stöd från matchande TX/RX eller från en signerad ADVERT som rapporterats utan relähopp. Härledda länkar använder identifierade, intilliggande noder i den observerade vägen. Kvarvarande Direct-hopp visas streckade. En tvetydig identitet eller saknad position lämnar en lucka.
-- Gränserna är 512 noder, 24 aktiva pakethändelser, 16 observationer och 112 länkar per händelse, 48 MQTT-meddelanden i kön och 128 spår i vyn. MQTT körs i en egen tråd. Huvudtråden äger registret, trafikmotorn och all LVGL-användning.
+- Linux har plats för 24 aktiva pakethändelser, 16 observationer och 112 länkar per händelse, 48 MQTT-meddelanden i kön och 128 spår i vyn. MQTT körs i en egen tråd. Huvudtråden äger registret, trafikmotorn och all LVGL-användning.
 
 ## Karta
 

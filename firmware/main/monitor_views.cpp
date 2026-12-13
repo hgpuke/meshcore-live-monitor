@@ -116,7 +116,7 @@ void station(char* text, size_t size, const meshmon::Registry& registry, const u
     char id[65];
     hex(id, key, bytes);
     if (bytes == 32) {
-        if (const auto* node = registry.get(id); node && !node->name.empty()) name_to(text, size, node->name);
+        if (const auto name = registry.name(registry.get(id)); !name.empty()) name_to(text, size, name);
         else std::snprintf(text, size, "%.12s", id);
     } else std::snprintf(text, size, "%s (prefix)", id);
 }
@@ -656,15 +656,16 @@ void make_stats() {
 void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summary,
                   const meshmon::TrafficStats& traffic, live::Status status, uint32_t presentation_drops) {
     size_t observed = 0;
-    std::array<const meshmon::Node*, 4> top{};
-    for (const auto& entry : registry.nodes()) {
-        const auto& node = entry.second;
-        if (!node.observed_reports) continue;
+    std::array<meshmon::NodeId, 4> top{};
+    for (size_t i = 1; i <= registry.size(); ++i) {
+        const auto id = meshmon::NodeId(i);
+        const auto reports = registry.activity(id).reports;
+        if (!reports) continue;
         ++observed;
-        for (size_t i = 0; i < top.size(); ++i) {
-            if (top[i] && top[i]->observed_reports >= node.observed_reports) continue;
-            std::move_backward(top.begin() + i, top.end() - 1, top.end());
-            top[i] = &node;
+        for (size_t j = 0; j < top.size(); ++j) {
+            if (registry.activity(top[j]).reports >= reports) continue;
+            std::move_backward(top.begin() + j, top.end() - 1, top.end());
+            top[j] = id;
             break;
         }
     }
@@ -694,11 +695,11 @@ void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summ
                                   types[i], summary.types[i], ++listed % 4 == 0 ? "\n" : "    ");
         }
         used += std::snprintf(text + used, sizeof text - used, "\n\nMest aktiva observatörer · rapporter\n");
-        for (auto* node : top) {
+        for (auto node : top) {
             if (!node) break;
             char name[46];
-            name_to(name, sizeof name, node->name.empty() ? std::string_view(node->key).substr(0, 12) : std::string_view(node->name));
-            used += std::snprintf(text + used, sizeof text - used, "%s    %" PRIu32 "\n", name, node->observed_reports);
+            name_to(name, sizeof name, registry.name(node).empty() ? registry.key(node).substr(0, 12) : registry.name(node));
+            used += std::snprintf(text + used, sizeof text - used, "%s    %" PRIu32 "\n", name, registry.activity(node).reports);
         }
     }
     if (std::strcmp(lv_label_get_text(body), text)) lv_label_set_text(body, text);

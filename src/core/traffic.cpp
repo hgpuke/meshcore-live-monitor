@@ -1,14 +1,10 @@
 #include "traffic.hpp"
 
 #include <algorithm>
-#include <tuple>
+#include <cstring>
 
 namespace meshmon {
 namespace {
-bool matches(const Node* node, std::string_view prefix) {
-    return node && !prefix.empty() && node->key.compare(0, prefix.size(), prefix) == 0;
-}
-
 // Paths share the on-air descriptor and their byte-sized hop prefixes.
 struct Path {
     const uint8_t* data;
@@ -37,9 +33,14 @@ Traffic::Traffic(Registry& registry, Listener listener, Limits limits, ActivityL
     : registry_(registry), listener_(std::move(listener)), activity_(activity), report_(report), limits_(limits),
       registry_revision_(registry.revision()) {}
 
-bool Traffic::PairOrder::operator()(const Pair& a, const Pair& b) const {
-    // All endpoints point into the stable registry.
-    return std::tie(a.first->key, a.second->key) < std::tie(b.first->key, b.second->key);
+bool Traffic::pair_less(const Pair& a, const Pair& b) const {
+    const auto key_less = [this](NodeId x, NodeId y) {
+        const auto* x_key = registry_.row(x);
+        const auto* y_key = registry_.row(y);
+        if (!x_key || !y_key) return x_key == y_key ? x < y : x_key == nullptr;
+        return std::memcmp(x_key, y_key, NodeKey{}.size()) < 0;
+    };
+    return a.first == b.first ? key_less(a.second, b.second) : key_less(a.first, b.first);
 }
 
 void Traffic::reset() {
@@ -91,12 +92,15 @@ void Traffic::observe(Observation report, int64_t time_ms) {
         registry_.update(std::move(*report.packet.advert));
         report.packet.advert.reset();
     }
-    if (!report.observer.empty()) registry_.update({report.observer, {}, Role::Unknown, {}}, true);
-    auto* observer = registry_.get(report.observer);
+    auto observer = registry_.get(report.observer);
+    if (!observer && !report.observer.empty()) {
+        registry_.update({report.observer, {}, Role::Unknown, {}}, true);
+        observer = registry_.get(report.observer);
+    }
     if (activity_) {
-        const auto* sender = registry_.get(report.packet.sender_key);
-        if (sender && sender != observer) activity_(*sender, time_ms, nullptr);
-        if (observer) activity_(*observer, time_ms, report.direction == Direction::Rx ? &report.signal : nullptr);
+        const auto sender = registry_.get(report.packet.sender_key);
+        if (sender && sender != observer) activity_(sender, time_ms, nullptr);
+        if (observer) activity_(observer, time_ms, report.direction == Direction::Rx ? &report.signal : nullptr);
     }
     auto it = std::find_if(events_.rbegin(), events_.rend(), [&](const Event& event) {
         return event.packet.hash == report.packet.hash && event.packet.flood() == report.packet.flood();
@@ -121,7 +125,7 @@ void Traffic::observe(Observation report, int64_t time_ms) {
 }
 
 bool Traffic::add_frame(Event& event, const std::vector<std::string>& hops, uint8_t width,
-                        Direction direction, const Node* observer) {
+                        Direction direction, NodeId observer) {
     if (hops.size() > limits_.hops || width < 1 || width > 3 || hops.size() > 63 || hops.size() * width > 64) {
         ++stats_.hop_capacity_drops;
         return false;
@@ -134,7 +138,7 @@ bool Traffic::add_frame(Event& event, const std::vector<std::string>& hops, uint
     }
     if (direction == Direction::Unknown || !observer) {
         direction = Direction::Unknown;
-        observer = nullptr;
+        observer = 0;
     }
     size_t offset = 0;
     while (offset < event.paths.size()) {
@@ -175,20 +179,20 @@ void Traffic::refresh(Event& event) {
     claims.clear();
     bool ambiguous = false;
     const auto path_of = [&](const Frame& frame) { return Path{event.paths.data() + frame.path}; };
-    const auto claim_at = [](auto& list, const Pair& pair) {
+    const auto claim_at = [&](auto& list, const Pair& pair) {
         return std::lower_bound(list.begin(), list.end(), pair,
-            [](const Claim& claim, const Pair& wanted) { return PairOrder{}(claim.endpoints, wanted); });
+            [&](const Claim& claim, const Pair& wanted) { return pair_less(claim.endpoints, wanted); });
     };
-    const auto resolve = [&](const std::string& prefix, bool relay) -> const Node* {
-        if (prefix.empty()) return nullptr;
+    const auto resolve = [&](const std::string& prefix, bool relay) -> NodeId {
+        if (prefix.empty()) return 0;
         const auto result = registry_.resolve(prefix, relay);
         ambiguous |= result.match == Match::Ambiguous;
         return result.node;
     };
-    const auto add = [&](const Node* from, const Node* to, Evidence evidence, size_t order) {
+    const auto add = [&](NodeId from, NodeId to, Evidence evidence, size_t order) {
         if (!from || !to) { ++stats_.route_unknown_endpoint; return; }
         if (from == to) return;
-        if (!from->location || !to->location) { ++stats_.route_missing_position; return; }
+        if (!registry_.location(from) || !registry_.location(to)) { ++stats_.route_missing_position; return; }
         const Pair pair{from, to};
         auto it = claim_at(claims, pair);
         if (it == claims.end() || it->endpoints != pair) {
@@ -209,8 +213,8 @@ void Traffic::refresh(Event& event) {
         }
     };
     const auto signed_sender = registry_.get(event.packet.sender_key);
-    const auto exact_transmitter = [&](const Frame& frame) -> const Node* {
-        const Node* sender = nullptr;
+    const auto exact_transmitter = [&](const Frame& frame) -> NodeId {
+        NodeId sender = 0;
         const auto path = path_of(frame);
         for (const auto& candidate : event.frames) {
             if (candidate.direction != Direction::Tx || !candidate.observer ||
@@ -219,43 +223,43 @@ void Traffic::refresh(Event& event) {
                 candidate.observer != signed_sender) continue;
             if (event.packet.flood()) {
                 const bool valid = path.empty()
-                    ? (event.packet.sender_key.empty() || event.packet.sender_key == candidate.observer->key) &&
-                      (event.packet.sender_prefix.empty() || matches(candidate.observer, event.packet.sender_prefix))
-                    : matches(candidate.observer, path.hop(path.size() - 1));
+                    ? (event.packet.sender_key.empty() || registry_.matches(candidate.observer, event.packet.sender_key)) &&
+                      (event.packet.sender_prefix.empty() || registry_.matches(candidate.observer, event.packet.sender_prefix))
+                    : registry_.matches(candidate.observer, path.hop(path.size() - 1));
                 if (!valid) continue;
             }
             if (sender && sender != candidate.observer) {
                 ambiguous = true;
-                return nullptr;
+                return 0;
             }
             sender = candidate.observer;
         }
         return sender;
     };
     if (event.packet.flood()) {
-        const auto* sender = signed_sender;
+        auto sender = signed_sender;
         bool conflicting_origins = false;
         if (!sender) {
             for (const auto& frame : event.frames) {
                 if (frame.direction != Direction::Tx || !frame.observer || !path_of(frame).empty() ||
-                    (!event.packet.sender_prefix.empty() && !matches(frame.observer, event.packet.sender_prefix))) continue;
+                    (!event.packet.sender_prefix.empty() && !registry_.matches(frame.observer, event.packet.sender_prefix))) continue;
                 if (sender && sender != frame.observer) conflicting_origins = true;
                 sender = frame.observer;
             }
         }
         ambiguous |= conflicting_origins;
-        const auto* origin = conflicting_origins ? nullptr :
+        const auto origin = conflicting_origins ? 0 :
             sender ? sender : resolve(event.packet.sender_prefix, false);
 
         for (const auto& frame : event.frames) {
             const auto path = path_of(frame);
-            const auto* last = origin;
-            const auto* tx = exact_transmitter(frame);
+            auto last = origin;
+            const auto tx = exact_transmitter(frame);
             for (size_t i = 0; i < path.size(); ++i) {
                 const bool tail = i + 1 == path.size();
                 const auto prefix = path.hop(i);
-                const auto* relay = tail && frame.direction == Direction::Tx &&
-                    matches(frame.observer, prefix) ? frame.observer : resolve(prefix, true);
+                const auto relay = tail && frame.direction == Direction::Tx &&
+                    registry_.matches(frame.observer, prefix) ? frame.observer : resolve(prefix, true);
                 add(last, relay, Evidence::Inferred, i);
                 last = relay;
             }
@@ -271,7 +275,7 @@ void Traffic::refresh(Event& event) {
             }
         }
     } else {
-        const auto* destination = resolve(event.packet.destination_prefix, false);
+        const auto destination = resolve(event.packet.destination_prefix, false);
         for (const auto& frame : event.frames) {
             const auto path = path_of(frame);
             // Firmware originates Direct ADVERTs as zero-hop broadcasts.
@@ -279,15 +283,15 @@ void Traffic::refresh(Event& event) {
                 add(signed_sender, frame.observer, Evidence::Verified, 0);
                 continue;
             }
-            const auto* tx = exact_transmitter(frame);
-            const Node* removed = nullptr;
-            const Node* prior_tx = nullptr;
+            const auto tx = exact_transmitter(frame);
+            NodeId removed = 0;
+            NodeId prior_tx = 0;
             bool conflict = false;
             bool prior_rx = false;
             for (const auto& previous : event.frames) {
                 const auto before = path_of(previous);
                 if (before.size() != path.size() + 1 || !path.follows(before)) continue;
-                const auto* relay = resolve(before.hop(0), true);
+                const auto relay = resolve(before.hop(0), true);
                 if (!relay || (removed && removed != relay) || (tx && tx != relay)) {
                     conflict = true;
                     continue;
@@ -298,8 +302,8 @@ void Traffic::refresh(Event& event) {
             }
             ambiguous |= conflict;
             if (!conflict) add(prior_tx, removed, prior_rx ? Evidence::Verified : Evidence::Inferred, 0);
-            const auto* last = tx ? tx : conflict ? nullptr : removed;
-            const auto* receiver = path.empty() ? destination : resolve(path.hop(0), true);
+            const auto last = tx ? tx : conflict ? 0 : removed;
+            const auto receiver = path.empty() ? destination : resolve(path.hop(0), true);
             if (frame.direction == Direction::Rx) {
                 if (receiver == frame.observer || (path.empty() && event.packet.destination_prefix.empty())) {
                     add(last, frame.observer, tx ? Evidence::Verified : Evidence::Inferred, 0);
@@ -309,10 +313,10 @@ void Traffic::refresh(Event& event) {
             if (std::any_of(event.frames.begin(), event.frames.end(),
                             [&](const Frame& next) { return path_of(next).follows(path); })) continue;
             // Direct wire paths are the remaining route. Keep them separate from on-air evidence.
-            const auto* prior = last;
+            auto prior = last;
             size_t order = 0;
             for (size_t i = 0; i < path.size(); ++i) {
-                const auto* hop = resolve(path.hop(i), true);
+                const auto hop = resolve(path.hop(i), true);
                 add(prior, hop, Evidence::Remaining, order++);
                 prior = hop;
             }
@@ -343,7 +347,8 @@ void Traffic::refresh(Event& event) {
             ++it;
             continue;
         }
-        const auto delivered = std::lower_bound(event.delivered.begin(), event.delivered.end(), pair, PairOrder{});
+        const auto delivered = std::lower_bound(event.delivered.begin(), event.delivered.end(), pair,
+                                                [&](const Pair& a, const Pair& b) { return pair_less(a, b); });
         const bool observed = delivered == event.delivered.end() || *delivered != pair;
         if (observed) {
             if (event.delivered.size() >= limits_.links) {

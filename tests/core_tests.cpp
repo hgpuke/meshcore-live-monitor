@@ -1,9 +1,11 @@
 #include "core/traffic.hpp"
 #include "core/map.hpp"
+#include "core/node_flash.hpp"
 #include "core/public_chat.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -96,29 +98,29 @@ void viewport_tests() {
 void registry_tests(const std::string& captures) {
     Registry region;
     std::ifstream input(captures + "/meshat-corescope-lpi.json");
-    CHECK(region.import(input) && region.nodes().size() == 101);
+    CHECK(region.import(input) && region.size() == 101);
     size_t positioned = 0;
-    for (const auto& [key, node] : region.nodes()) if (node.location) ++positioned;
+    for (size_t i = 1; i <= region.size(); ++i) if (region.location(NodeId(i))) ++positioned;
     CHECK(positioned > 50);
     std::stringstream storage;
     region.write(storage);
     Registry loaded;
-    CHECK(loaded.import(storage) && loaded.nodes().size() == 101);
+    CHECK(loaded.import(storage) && loaded.size() == 101);
     Registry page;
     std::ifstream example(captures + "/meshat-corescope-nodes.json");
-    CHECK(page.import(example) && page.nodes().size() == 50);
+    CHECK(page.import(example) && page.size() == 50);
     CHECK(!position(0, 0) && !position(91, 4) && position(0, 4));
 
     Registry registry;
     registry.update({key("bbbbcc"), "Known", Role::Repeater, position(58, 15)});
     registry.update({key("bbaa11"), "Unknown position", Role::Repeater, position(0, 0)});
     CHECK(registry.resolve("bb", true).match == Match::Ambiguous);
-    CHECK(registry.resolve("bbbb", true).node != nullptr);
-    CHECK(registry.resolve("bbaa11", true).node && !registry.resolve("bbaa11", true).node->location);
+    CHECK(registry.resolve("bbbb", true).node != 0);
+    CHECK(registry.resolve("bbaa11", true).node && !registry.location(registry.resolve("bbaa11", true).node));
     CHECK(registry.resolve("bbaa10", true).match == Match::Unknown);
     registry_report(registry, "meshcore/LPI/" + key("dd01") + "/status",
                     R"({"origin":"Observer","lat":"58.4","lon":15.6,"repeat":"on"})");
-    CHECK(registry.get(key("dd01")) && registry.get(key("dd01"))->location);
+    CHECK(registry.get(key("dd01")) && registry.location(registry.get(key("dd01"))));
 }
 
 struct Result {
@@ -135,7 +137,7 @@ void traffic_tests() {
     registry.update({key("ff"), "Without coordinates", Role::Repeater, {}});
     std::vector<Result> output;
     Traffic traffic(registry, [&](const Link& link) {
-        output.push_back({link.from->key.substr(0, 2), link.to->key.substr(0, 2),
+        output.push_back({registry.key(link.from).substr(0, 2), registry.key(link.to).substr(0, 2),
                           link.change, link.evidence, link.event});
     });
     const auto sent = [&](std::string_view raw, const std::string& observer, Direction direction, int64_t time) {
@@ -224,6 +226,104 @@ void chat_and_route_budget_tests() {
     CHECK(reports[0].event == reports[1].event && reports[0].hops == 17);
 }
 
+void node_snapshot_tests() {
+    const auto source_key = [](size_t i) {
+        char hex[9];
+        // Spread consecutive IDs across the sorted index so insertion order differs from key order.
+        std::snprintf(hex, sizeof hex, "%08x", uint32_t(i * 2654435761U));
+        return key(hex);
+    };
+    Registry source;
+    for (size_t i = 1; i <= 2000; ++i) {
+        CHECK(source.update({source_key(i), "Östra Åby", Role::Repeater, position(58.4, 15.6), 100}));
+    }
+    const auto capacity = 320 * 1024;
+    const auto close_file = [](FILE* file) { std::fclose(file); };
+    auto file = std::unique_ptr<FILE, decltype(close_file)>(std::tmpfile(), close_file);
+    CHECK(file && source.write_binary(file.get()));
+    const auto disk = check_node_file(file.get(), capacity);
+    CHECK(disk && disk->count == 2000);
+
+    struct SimulatedFlash {
+        std::vector<uint8_t> bytes;
+        int stops_after = -1;
+        size_t writes = 0, erases = 0;
+    } fake{std::vector<uint8_t>(capacity, 0xff)};
+    const NodeFlash flash{4096, fake.bytes.size(), fake.bytes.data(), &fake,
+        [](void* device, size_t offset, size_t size) {
+            auto& target = *static_cast<SimulatedFlash*>(device);
+            ++target.erases;
+            if (target.stops_after == 0) {
+                std::fill_n(target.bytes.data() + offset, 16, 0xff);
+                return false;
+            }
+            if (target.stops_after > 0) --target.stops_after;
+            std::fill_n(target.bytes.data() + offset, size, 0xff);
+            return true;
+        },
+        [](void* device, size_t offset, const void* data, size_t size) {
+            auto& target = *static_cast<SimulatedFlash*>(device);
+            ++target.writes;
+            const size_t written = target.stops_after == 0 ? 8 : size;
+            if (target.stops_after > 0) --target.stops_after;
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < written; ++i) target.bytes[offset + i] &= bytes[i];
+            return written == size;
+        }};
+    std::array<uint8_t, 4096> sector;
+    CHECK(install_node_flash(file.get(), *disk, flash, sector.data()));
+    const auto old = NodeSnapshot::open(fake.bytes.data(), fake.bytes.size());
+    CHECK(old && old->crc == disk->crc && fake.erases == 71);
+
+    Registry live(4, capacity);
+    CHECK(live.prepare(old->count));
+    live.attach(*old);
+    for (size_t i = 1; i <= 2000; ++i) CHECK(live.get(source_key(i)) == i);
+    const auto first_key = source_key(1);
+    const auto original = live.get(first_key);
+    CHECK(live.name(original) == "Östra Åby");
+    CHECK(live.resolve(first_key.substr(0, 6), true).node == original);
+    const auto collision = key(first_key.substr(0, 6) + "ff");
+    CHECK(live.update({collision, "Lambohov", Role::Unknown, {}}));
+    CHECK(live.resolve(first_key.substr(0, 6), true).match == Match::Ambiguous);
+    CHECK(live.update({collision, "Lambohov", Role::Companion, {}}));
+    CHECK(live.resolve(first_key.substr(0, 6), true).node == original);
+    CHECK(live.resolve(first_key.substr(0, 6), false).match == Match::Ambiguous);
+    CHECK(live.update({first_key, "Ny position", Role::Repeater, position(58.45, 15.6), 101}));
+    CHECK(live.location(original)->lat == 58.45);
+    CHECK(!live.update({first_key, "Gammal position", Role::Repeater, position(58.3, 15.6), 100}));
+    live.count_report(first_key);
+    CHECK(live.activity(original).reports == 1);
+
+    auto updated = std::unique_ptr<FILE, decltype(close_file)>(std::tmpfile(), close_file);
+    CHECK(updated && live.write_binary(updated.get()));
+    const auto committed = check_node_file(updated.get(), capacity);
+    CHECK(committed && committed->count == 2001);
+    live.unmap();
+    fake.stops_after = 2;
+    CHECK(!install_node_flash(updated.get(), *committed, flash, sector.data()));
+    CHECK(!NodeSnapshot::open(fake.bytes.data(), fake.bytes.size()));
+    CHECK(check_node_file(updated.get(), capacity)->crc == committed->crc);
+
+    // Rebuild using exactly the same SD generation after a simulated power cut.
+    fake.stops_after = -1;
+    fake.erases = 0;
+    CHECK(install_node_flash(updated.get(), *committed, flash, sector.data()));
+    CHECK(fake.erases < 8);
+    const auto recovered = NodeSnapshot::open(fake.bytes.data(), fake.bytes.size());
+    CHECK(recovered && recovered->crc == committed->crc);
+    live.attach(*recovered);
+    CHECK(live.get(first_key) == original && live.name(original) == "Ny position");
+    CHECK(live.activity(original).reports == 1 && live.get(collision) == 2001);
+
+    Registry limited(1, node_file_size(2001));
+    CHECK(limited.prepare(recovered->count));
+    limited.attach(*recovered);
+    CHECK(!limited.update({key("faff00"), "Over capacity"}));
+    CHECK(limited.resolve("faffff", true).match == Match::Ambiguous);
+    CHECK(limited.resolve(first_key.substr(0, 6), true).node == original);
+}
+
 void compact_reconstruction_budget_tests() {
     Registry registry;
     for (const auto* prefix : {"aa", "bb", "cc"}) {
@@ -231,7 +331,7 @@ void compact_reconstruction_budget_tests() {
     }
     std::vector<Result> output;
     Traffic traffic(registry, [&](const Link& link) {
-        output.push_back({link.from->key.substr(0, 2), link.to->key.substr(0, 2),
+        output.push_back({registry.key(link.from).substr(0, 2), registry.key(link.to).substr(0, 2),
                           link.change, link.evidence, link.event});
     }, {6, 2, 12, 16, 1});
     const auto send = [&](const char* raw, const char* observer, Direction direction) {
@@ -262,6 +362,7 @@ int main(int argc, char** argv) {
     observer_tests();
     viewport_tests();
     registry_tests(argv[1]);
+    node_snapshot_tests();
     traffic_tests();
     chat_and_route_budget_tests();
     compact_reconstruction_budget_tests();

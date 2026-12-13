@@ -13,8 +13,8 @@ enum class Change : uint8_t { Added, Updated, Removed };
 
 struct Link {
     uint64_t event;
-    const Node* from;
-    const Node* to;
+    NodeId from;
+    NodeId to;
     uint8_t type;
     Evidence evidence;
     uint8_t order;
@@ -39,7 +39,7 @@ struct TrafficStats {
 class Traffic {
 public:
     using Listener = std::function<void(const Link&)>;
-    using ActivityListener = void (*)(const Node&, int64_t, const Signal*);
+    using ActivityListener = void (*)(NodeId, int64_t, const Signal*);
     using ReportListener = void (*)(const Observation&, uint64_t event, bool first, int64_t time_ms);
     // Called after the last read of the input, before reconstruction or report callbacks.
     using InputConsumed = void (*)(std::string_view topic, std::string_view payload, int64_t time_ms, bool valid);
@@ -65,14 +65,12 @@ public:
 
 private:
     struct Frame {
-        const Node* observer;
+        NodeId observer;
         uint16_t path;
         Direction direction;
     };
-    using Pair = std::pair<const Node*, const Node*>;
-    struct PairOrder {
-        bool operator()(const Pair& a, const Pair& b) const;
-    };
+    using Pair = std::pair<NodeId, NodeId>;
+    bool pair_less(const Pair& a, const Pair& b) const;
     struct Claim {
         Pair endpoints;
         Evidence evidence;
@@ -92,7 +90,7 @@ private:
     };
 
     bool add_frame(Event& event, const std::vector<std::string>& hops, uint8_t width,
-                   Direction direction, const Node* observer);
+                   Direction direction, NodeId observer);
     void refresh(Event& event);
     void refresh_on_registry_change();
     Registry& registry_;

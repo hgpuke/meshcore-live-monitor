@@ -1,15 +1,21 @@
 #include "node_refresh.hpp"
 #include "core/registry_json.hpp"
+#include "core/node_flash.hpp"
 #include "memory.hpp"
 #include "sd_maintenance.hpp"
 
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_timer.h"
 
 #include <algorithm>
 #include <array>
-#include <bitset>
+#include <cinttypes>
+#include <cstring>
+#include <new>
 #include <cmath>
 #include <cstdio>
 #include <type_traits>
@@ -18,10 +24,28 @@
 namespace node_refresh {
 namespace {
 using namespace meshmon;
-constexpr char download[] = "/sdcard/nodes-lpi.http", staged[] = "/sdcard/nodes-lpi.json.part";
-constexpr size_t max_body = 256 * 1024, max_token = 1024, max_page_count = 8;
-constexpr size_t supported_nodes = 144;
-constexpr int64_t request_budget_us = 15'000'000;
+constexpr char download[] = "/sdcard/nodes-lpi.http", staged[] = "/sdcard/nodes-lpi.mnr.part";
+constexpr char legacy[] = "/sdcard/nodes-lpi.json", journal[] = "/sdcard/nodes-lpi.changes";
+constexpr size_t max_body = 1024 * 1024, max_token = 1024;
+constexpr int64_t request_budget_us = 90'000'000;
+constexpr size_t heap_reserve = 36 * 1024, tls_block = 16 * 1024;
+using File = std::unique_ptr<FILE, decltype(&std::fclose)>;
+const esp_partition_t* partition;
+const uint8_t* mapped;
+bool install_pending = false, journal_blocked = false;
+constexpr long journal_budget = 64 * 1024;
+long journal_size = 0;
+std::array<uint8_t, 32> persisted_uncertain{};
+int64_t last_checkpoint_try = -30'000'000;
+
+FILE* open_node_file(const char* path, const char* mode) {
+    FILE* file = std::fopen(path, mode);
+    if (file && std::setvbuf(file, nullptr, _IOFBF, 512)) {
+        std::fclose(file);
+        return nullptr;
+    }
+    return file;
+}
 
 // Bound the lexer as well as the response. A bad string or number must not
 // make the JSON parser allocate an entire response as a single token.
@@ -165,7 +189,7 @@ private:
 
 template<class Sink>
 bool scan(const char* path, size_t limit, Page& page, Sink sink) {
-    FILE* file = std::fopen(path, "rb");
+    FILE* file = open_node_file(path, "rb");
     if (!file) return false;
     Rows rows(sink, limit);
     const bool ok = bounded_tokens(file) && Json::sax_parse(file, &rows) && rows.nodes &&
@@ -190,7 +214,7 @@ bool fetch(size_t offset, int64_t deadline) {
     const auto length = opened == ESP_OK ? esp_http_client_fetch_headers(client) : -1;
     const int status = esp_http_client_get_status_code(client);
     bool ok = length >= 0 && length <= int64_t(max_body) && status == 200;
-    FILE* file = ok ? std::fopen(download, "wb") : nullptr;
+    FILE* file = ok ? open_node_file(download, "wb") : nullptr;
     ok = file != nullptr;
     char block[512];
     size_t bytes = 0;
@@ -207,95 +231,410 @@ bool fetch(size_t offset, int64_t deadline) {
     return ok;
 }
 
-bool write_row(FILE* file, const Node& node, bool first) {
-    const auto row = encode_node(node);
-    return (first || std::fputc(',', file) != EOF) && std::fwrite(row.data(), 1, row.size(), file) == row.size();
+bool row_at(FILE* file, size_t id, const NodeRecord& row) {
+    return !std::fseek(file, node_header_size + (id - 1) * row.size(), SEEK_SET) &&
+           std::fwrite(row.data(), 1, row.size(), file) == row.size();
 }
 
-void apply(Registry& registry, Node node) {
-    const auto* old = registry.get(node.key);
-    if (old && old->advert_time == node.advert_time) node.advert_time = 0;
-    registry.update(std::move(node));
+bool save_header(FILE* file, size_t count, const std::array<uint8_t, 32>& uncertain) {
+    if (!can_grow(4 * count)) return false;
+    const auto before = heap_caps_get_free_size(internal);
+    const auto start = esp_timer_get_time();
+    const auto ok = finish_node_file(file, count, uncertain) && fsync(fileno(file)) == 0;
+    DIAG_LOG("Node index: %zu nodes, scratch=%zu B, free_before=%zu B, time=%lld ms",
+             count, 4 * count, before, (esp_timer_get_time() - start) / 1000);
+    return ok;
+}
+
+bool next_file(File& file, size_t count, const std::array<uint8_t, 32>& uncertain) {
+    const bool ready = save_header(file.get(), count, uncertain);
+    const bool closed = std::fclose(file.release()) == 0;
+    return ready && closed && sd_maintenance::commit_staged_file(cache);
+}
+
+void put32(uint8_t* out, uint32_t n) {
+    for (size_t i = 0; i < 4; ++i) out[i] = n >> (8 * i);
+}
+uint32_t get32(const uint8_t* in) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < 4; ++i) n |= uint32_t(in[i]) << (8 * i);
+    return n;
+}
+using ChangeRecord = std::array<uint8_t, sizeof(NodeRecord) + 2 + 4>;
+constexpr size_t change_payload = ChangeRecord{}.size() - 4;
+
+bool append(FILE* file, NodeId id, const NodeRecord& row) {
+    ChangeRecord entry;
+    entry[0] = id;
+    entry[1] = id >> 8;
+    std::copy(row.begin(), row.end(), entry.begin() + 2);
+    put32(entry.data() + change_payload, node_crc(0, entry.data(), change_payload));
+    return std::fwrite(entry.data(), 1, entry.size(), file) == entry.size();
+}
+
+void restore_changes(Registry& registry) {
+    journal_blocked = false;
+    journal_size = 0;
+    File file(open_node_file(journal, "r+b"), std::fclose);
+    if (!file) return;
+    uint8_t header[8];
+    if (std::fread(header, 1, sizeof header, file.get()) != sizeof header ||
+        std::memcmp(header, "MNC1", 4) || get32(header + 4) != registry.snapshot().crc) return;
+    ChangeRecord entry;
+    size_t read = 0;
+    size_t valid_end = sizeof header;
+    while (valid_end + entry.size() <= size_t(journal_budget) &&
+           (read = std::fread(entry.data(), 1, entry.size(), file.get())) == entry.size()) {
+        if (get32(entry.data() + change_payload) != node_crc(0, entry.data(), change_payload)) break;
+        const NodeId id = uint16_t(entry[0]) | (uint16_t(entry[1]) << 8);
+        if (!id) {
+            std::array<uint8_t, 32> uncertain;
+            std::copy_n(entry.begin() + 2, uncertain.size(), uncertain.begin());
+            registry.add_uncertainty(uncertain);
+        } else {
+            NodeRecord row;
+            std::copy_n(entry.begin() + 2, row.size(), row.begin());
+            // During replay the journal is the source. Never compact a partial replay.
+            if (!registry.restore(id, row)) {
+                ESP_LOGW(tag, "Node journal needs more memory; keeping journal for retry");
+                journal_blocked = true;
+                registry.mark_overflow();
+                return;
+            }
+        }
+        valid_end += entry.size();
+    }
+    if (valid_end + entry.size() > size_t(journal_budget)) read = std::fgetc(file.get()) != EOF;
+    if (read) {
+        ESP_LOGW(tag, "Ignoring incomplete, oversized or damaged node journal tail");
+        if (ftruncate(fileno(file.get()), valid_end) || fsync(fileno(file.get()))) {
+            journal_blocked = true;
+            return;
+        }
+    }
+    journal_size = valid_end;
+    registry.persisted();
+    persisted_uncertain = registry.uncertain();
+}
+
+bool persist_changes(Registry& registry) {
+    if (journal_blocked) return false;
+    const auto& edits = registry.edits();
+    const bool uncertainty_changed = persisted_uncertain != registry.uncertain();
+    if (!uncertainty_changed && std::none_of(edits.begin(), edits.end(), [](const auto& e) { return e.pending; })) return true;
+    File file(open_node_file(journal, "r+b"), std::fclose);
+    uint8_t header[8];
+    std::memcpy(header, "MNC1", 4);
+    put32(header + 4, registry.snapshot().crc);
+    uint8_t previous[8];
+    if (!file || std::fread(previous, 1, sizeof previous, file.get()) != sizeof previous ||
+        std::memcmp(previous, header, sizeof header)) {
+        file.reset();
+        file.reset(open_node_file(journal, "w+b"));
+        if (!file || std::fwrite(header, 1, sizeof header, file.get()) != sizeof header) return false;
+    }
+    if (std::fseek(file.get(), 0, SEEK_END)) return false;
+    const auto start = std::ftell(file.get());
+    if (start < 0) return false;
+    const auto pending = std::count_if(edits.begin(), edits.end(), [](const auto& e) { return e.pending; });
+    if (start + long((pending + uncertainty_changed) * ChangeRecord{}.size()) > journal_budget) {
+        journal_size = journal_budget;
+        return false;
+    }
+    bool ok = true;
+    for (const auto& edit : edits) {
+        if (ok && edit.pending) ok = append(file.get(), edit.id, edit.row);
+    }
+    if (ok && uncertainty_changed) {
+        NodeRecord record{};
+        std::copy(registry.uncertain().begin(), registry.uncertain().end(), record.begin());
+        ok = append(file.get(), 0, record);
+    }
+    if (std::fflush(file.get()) || fsync(fileno(file.get()))) ok = false;
+    if (!ok) {
+        ftruncate(fileno(file.get()), start);
+        fsync(fileno(file.get()));
+        return false;
+    }
+    const auto end = std::ftell(file.get());
+    if (std::fclose(file.release())) return false;
+    journal_size = end;
+    registry.persisted();
+    persisted_uncertain = registry.uncertain();
+    return true;
+}
+
+bool map_partition() {
+    partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, esp_partition_subtype_t(0x40), "nodes");
+    if (!partition || partition->size != partition_bytes) {
+        ESP_LOGE(tag, "Missing node flash partition; flash partition-table.bin as well as firmware");
+        return false;
+    }
+    const void* address = nullptr;
+    esp_partition_mmap_handle_t handle;
+    if (esp_partition_mmap(partition, 0, partition->size, ESP_PARTITION_MMAP_DATA, &address, &handle) != ESP_OK) {
+        ESP_LOGE(tag, "Could not map node flash partition");
+        return false;
+    }
+    mapped = static_cast<const uint8_t*>(address);
+    return true;
+}
+
+bool install(Registry& registry, FILE* file, const NodeSnapshot& source) {
+    if (!partition || !mapped || !registry.prepare(source.count)) return false;
+    const auto current = NodeSnapshot::open(mapped, partition->size);
+    if (current && current->crc == source.crc && current->count == source.count &&
+        current->uncertain == source.uncertain) {
+        registry.attach(*current);
+        return true;
+    }
+    const auto block = partition->erase_size;
+    if (!can_grow(block)) return false;
+    const auto started = esp_timer_get_time();
+    auto buffer = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[block]);
+    if (!buffer) return false;
+    const NodeFlash flash{block, partition->size, mapped, nullptr,
+        [](void*, size_t offset, size_t size) {
+            auto result = esp_partition_erase_range(partition, offset, size);
+            vTaskDelay(1);
+            return result == ESP_OK;
+        },
+        [](void*, size_t offset, const void* bytes, size_t size) {
+            return esp_partition_write(partition, offset, bytes, size) == ESP_OK;
+        }};
+    registry.unmap();
+    if (!install_node_flash(file, source, flash, buffer.get())) {
+        ESP_LOGE(tag, "Node flash update incomplete; retrying from committed SD copy");
+        return false;
+    }
+    const auto saved = NodeSnapshot::open(mapped, partition->size);
+    if (!saved || saved->count != source.count || saved->crc != source.crc || saved->uncertain != source.uncertain) {
+        ESP_LOGE(tag, "Node flash validation failed");
+        return false;
+    }
+    registry.attach(*saved);
+    ESP_LOGI(tag, "Node flash refreshed: %zu nodes, %zu B, %lld ms",
+             saved->count, saved->size(), (esp_timer_get_time() - started) / 1000);
+    return true;
+}
+
+bool install_committed(Registry& registry) {
+    File file(open_node_file(cache, "rb"), std::fclose);
+    const auto source = file ? check_node_file(file.get(), partition_bytes) : std::nullopt;
+    if (!source || !install(registry, file.get(), *source)) {
+        install_pending = true;
+        registry.pause_updates();
+        registry.release_unused_activity();
+        return false;
+    }
+    install_pending = false;
+    return true;
+}
+
+bool migrate(Registry& registry) {
+    sd_maintenance::recover_map(legacy);
+    File file(open_node_file(staged, "w+b"), std::fclose);
+    if (!file) return false;
+    Page page;
+    if (std::fseek(file.get(), node_header_size, SEEK_SET)) return false;
+    size_t count = 0;
+    const auto rows = [&](Node node) {
+        NodeKey key;
+        if (!decode_node_key(node.key, key) || !registry.fits(count + 1)) return false;
+        const auto record = merge_node(nullptr, key, node, false);
+        ++count;
+        return std::fwrite(record.data(), 1, record.size(), file.get()) == record.size();
+    };
+    const bool imported = scan(legacy, UINT16_MAX, page, rows);
+    std::array<uint8_t, 32> uncertain{};
+    // Legacy overflow did not identify affected prefixes.
+    if (page.overflow) uncertain.fill(255);
+    if (!imported || !next_file(file, count, uncertain)) {
+        file.reset();
+        std::remove(staged);
+        return false;
+    }
+    ESP_LOGI(tag, "Migrated %zu nodes from %s", count, legacy);
+    return true;
 }
 } // namespace
 
-bool load_cache(Registry& registry) {
+bool can_grow(size_t bytes) {
+    const auto free = heap_caps_get_free_size(internal);
+    const auto largest = heap_caps_get_largest_free_block(internal);
+    // Keep this admission limit specific to register growth. Other subsystems retain their own budgets.
+    return free >= heap_reserve + bytes && largest >= bytes &&
+           (largest < tls_block || largest >= tls_block + bytes || free - bytes >= heap_reserve + tls_block);
+}
+
+bool load_cache(Registry& registry) try {
+    if (!map_partition()) return false;
     sd_maintenance::recover_map(cache);
-    Page page;
-    if (!scan(cache, registry.limit(), page, [](Node) { return true; })) return false;
-    if (!scan(cache, registry.limit(), page, [&](Node node) { apply(registry, std::move(node)); return true; })) return false;
-    if (page.overflow) registry.mark_overflow();
+    File file(open_node_file(cache, "rb"), std::fclose);
+    const auto source = file ? check_node_file(file.get(), partition_bytes) : std::nullopt;
+    if (source) {
+        if (!install(registry, file.get(), *source)) {
+            install_pending = true;
+            registry.pause_updates();
+            registry.release_unused_activity();
+            return false;
+        }
+    } else {
+        file.reset();
+        const auto old = NodeSnapshot::open(mapped, partition->size);
+        if (old && registry.prepare(old->count)) {
+            registry.attach(*old);
+            File output(open_node_file(staged, "w+b"), std::fclose);
+            bool saved = output && std::fwrite(mapped, 1, old->size(), output.get()) == old->size() &&
+                         !std::fflush(output.get()) && !fsync(fileno(output.get()));
+            if (output) saved = !std::fclose(output.release()) && saved;
+            if (saved && sd_maintenance::commit_staged_file(cache)) {
+                ESP_LOGW(tag, "Recovered missing or invalid SD node snapshot from flash");
+            } else {
+                std::remove(staged);
+                ESP_LOGW(tag, "SD node snapshot unavailable; using validated flash copy");
+            }
+        } else if (migrate(registry)) {
+            if (!install_committed(registry)) return false;
+        } else {
+            restore_changes(registry);
+            return registry.size() != 0;
+        }
+    }
+    file.reset();
+    restore_changes(registry);
+    return true;
+} catch (const std::bad_alloc&) {
+    ESP_LOGW(tag, "Node register loading failed: memory allocation");
+    return false;
+}
+
+static bool checkpoint(Registry& registry) {
+    if (!mapped) return false;
+    if (install_pending || journal_blocked) return false;
+    const auto now = esp_timer_get_time();
+    if (now - last_checkpoint_try < 10'000'000) return false;
+    last_checkpoint_try = now;
+    File file(open_node_file(staged, "w+b"), std::fclose);
+    if (!file || !can_grow(std::max(4 * registry.size(), size_t(partition->erase_size)))) {
+        file.reset();
+        std::remove(staged);
+        return false;
+    }
+    const auto ok = registry.write_binary(file.get()) && fsync(fileno(file.get())) == 0;
+    const auto closed = std::fclose(file.release()) == 0;
+    if (!ok || !closed || !sd_maintenance::commit_staged_file(cache)) {
+        std::remove(staged);
+        ESP_LOGW(tag, "Could not checkpoint node registry on SD");
+        return false;
+    }
+    if (!install_committed(registry)) return false;
+    std::remove(journal);
+    journal_size = 0;
+    persisted_uncertain = registry.uncertain();
     return true;
 }
 
-bool refresh(Registry& registry) {
-    static_assert(Registry::capacity >= supported_nodes);
-    if (registry.limit() > supported_nodes) return false;
-    const auto deadline = esp_timer_get_time() + request_budget_us;
-    FILE* output = std::fopen(staged, "wb");
-    if (!output) return false;
-    bool ok = std::fprintf(output, "{\"overflow\":%s,\"nodes\":[", registry.overflowed() ? "true" : "false") > 0;
-    std::array<uint32_t, supported_nodes> keys{};
-    std::bitset<supported_nodes> present;
-    size_t received = 0, added = 0;
-    const auto stage = [&](Node incoming) {
-        uint32_t hash = 2166136261U;
-        for (const unsigned char c : incoming.key) hash = (hash ^ c) * 16777619U;
-        const auto end = keys.begin() + received;
-        // A duplicate or fingerprint collision aborts the refresh safely.
-        if (received == registry.limit() || std::find(keys.begin(), end, hash) != end) return false;
-        const auto& old_nodes = registry.nodes();
-        const auto old = old_nodes.find(incoming.key);
-        if (old == old_nodes.end()) {
-            if (old_nodes.size() + ++added > registry.limit()) return false;
-        } else {
-            present.set(std::distance(old_nodes.begin(), old));
-            const Node* fallback = &old->second;
-            Node previous;
-            if (fallback->advert_time && fallback->advert_time >= incoming.advert_time) {
-                previous = std::move(incoming);
-                incoming = *fallback;
-                fallback = &previous;
-            }
-            if (incoming.name.empty()) incoming.name = fallback->name;
-            if (!incoming.location) incoming.location = fallback->location;
-            if (incoming.role == Role::Unknown) incoming.role = fallback->role;
+void maintain(Registry& registry, bool idle) {
+    static int64_t next_try = 0;
+    static uint32_t rejected = 0;
+    const auto now = esp_timer_get_time();
+    if (idle && !install_pending && !journal_blocked &&
+        (journal_size >= journal_budget || registry.edits().size() >= registry.edit_budget() * 3 / 4)) {
+        if (checkpoint(registry)) return;
+    }
+    if (now < next_try) return;
+    if (install_pending && !idle) return;
+    next_try = now + 30'000'000;
+    if (registry.rejected() != rejected) {
+        rejected = registry.rejected();
+        ESP_LOGW(tag, "Node registry admissions rejected=%" PRIu32 " nodes=%zu changes=%zu", rejected, registry.size(),
+                 registry.edits().size());
+    }
+    if (install_pending) {
+        const auto uncertain = registry.uncertain();
+        if (install_committed(registry)) {
+            restore_changes(registry);
+            registry.add_uncertainty(uncertain);
         }
-        keys[received] = hash;
-        return write_row(output, incoming, received++ == 0);
-    };
-    Page page;
-    for (size_t i = 0; ok && i < max_page_count; ++i) {
-        ok = esp_timer_get_time() < deadline && fetch(received, deadline) &&
-             scan(download, registry.limit() - received, page, stage) && page.has_more_field;
-        if (!ok || !page.more) break;
-        if (i + 1 == max_page_count || received == registry.limit()) ok = false;
+        return;
     }
-    std::remove(download);
-    // Leave room for reconstruction and the MQTT handshake after adding nodes.
-    // The per-node estimate includes the key, map node and both prefix indices.
-    if (ok && added && heap_caps_get_free_size(internal) < 32 * 1024 + added * 512) {
-        ESP_LOGW(tag, "CoreScope: insufficient heap for %zu new nodes", added);
-        ok = false;
+    if (journal_blocked) {
+        restore_changes(registry);
+        return;
     }
-    size_t index = 0;
-    for (const auto& entry : registry.nodes()) {
-        if (!ok) break;
-        if (!present.test(index++)) ok = write_row(output, entry.second, false);
+    if (!persist_changes(registry)) ESP_LOGW(tag, "Could not persist node journal");
+}
+
+bool refresh(Registry& registry) {
+    if (!mapped || journal_blocked) return false;
+    if (install_pending) {
+        const auto uncertain = registry.uncertain();
+        if (!install_committed(registry)) return false;
+        restore_changes(registry);
+        registry.add_uncertainty(uncertain);
     }
-    ok = ok && received && std::fputs("]}\n", output) >= 0 && std::fflush(output) == 0 && fsync(fileno(output)) == 0;
-    if (std::fclose(output) != 0) ok = false;
-    ok = ok && scan(staged, registry.limit(), page, [](Node) { return true; }) && sd_maintenance::commit_staged_file(cache);
-    if (!ok) {
+    if (!persist_changes(registry) && journal_size < journal_budget) return false;
+    try {
+        const auto deadline = esp_timer_get_time() + request_budget_us;
+        File output(open_node_file(staged, "w+b"), std::fclose);
+        if (!output) return false;
+        const auto existing = registry.size();
+        bool ok = !std::fseek(output.get(), node_header_size, SEEK_SET);
+        for (size_t i = 1; ok && i <= existing; ++i) {
+            const auto* record = registry.row(NodeId(i));
+            ok = record && std::fwrite(record, 1, sizeof(NodeRecord), output.get()) == sizeof(NodeRecord);
+        }
+        auto seen = std::make_unique<uint8_t[]>((existing + 7) / 8);
+        size_t count = existing, received = 0;
+        const auto stage = [&](Node incoming) {
+            NodeKey key;
+            if (!decode_node_key(incoming.key, key)) return false;
+            const auto old_id = registry.get(key);
+            if (old_id) {
+                auto& byte = seen[(old_id - 1) / 8];
+                const uint8_t bit = 1 << ((old_id - 1) % 8);
+                if (byte & bit) return false;
+                byte |= bit;
+                if (incoming.advert_time <= registry.advert_time(old_id)) incoming.advert_time = 0;
+            } else if (!registry.fits(count + 1)) {
+                ESP_LOGW(tag, "CoreScope union does not fit %zu B node partition", partition_bytes);
+                return false;
+            }
+            const auto id = old_id ? size_t(old_id) : ++count;
+            ++received;
+            return row_at(output.get(), id, merge_node(registry.row(old_id), key, incoming, false));
+        };
+        Page page;
+        while (ok) {
+            ok = esp_timer_get_time() < deadline && fetch(received, deadline) &&
+                scan(download, 500, page, stage) && page.has_more_field;
+            if (!ok || !page.more) break;
+        }
+        std::remove(download);
+        seen.reset();
+        // Allocate only after HTTPS is closed. Keep live IDs and activity across the new generation.
+        ok = ok && received && registry.prepare(count) && can_grow(partition->erase_size) &&
+             next_file(output, count, registry.uncertain());
+        if (!ok) {
+            output.reset();
+            std::remove(staged);
+            ESP_LOGW(tag, "CoreScope refresh rejected (HTTP, invalid list, capacity, heap or SD); keeping cache");
+            registry.release_unused_activity();
+            return false;
+        }
+        if (!install_committed(registry)) return false;
+        std::remove(journal);
+        journal_size = 0;
+        persisted_uncertain = registry.uncertain();
+        ESP_LOGI(tag, "CoreScope updated: %zu server nodes, %zu cached", received, registry.size());
+        return true;
+    } catch (const std::bad_alloc&) {
+        std::remove(download);
         std::remove(staged);
-        ESP_LOGW(tag, "CoreScope refresh failed (HTTP, invalid list, capacity or SD); keeping cache");
+        ESP_LOGW(tag, "CoreScope refresh allocation failed; keeping cache");
+        registry.release_unused_activity();
         return false;
     }
-    if (!scan(cache, registry.limit(), page, [&](Node node) { apply(registry, std::move(node)); return true; })) {
-        ESP_LOGW(tag, "CoreScope cache saved but could not be fully read back");
-        return false;
-    }
-    ESP_LOGI(tag, "CoreScope updated: %zu server nodes, %zu cached", received, registry.nodes().size());
-    return true;
 }
 } // namespace node_refresh

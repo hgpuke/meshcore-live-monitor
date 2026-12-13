@@ -201,7 +201,7 @@ void record(const meshmon::Observation& report, const meshmon::Registry& registr
         row.sender_bytes = meshmon::packet_bytes(report.packet.sender_key, row.sender.data(), row.sender.size());
     } else if (!report.packet.sender_prefix.empty()) {
         const auto identity = registry.resolve(report.packet.sender_prefix, false);
-        const auto& id = identity.node ? identity.node->key : report.packet.sender_prefix;
+        const auto id = identity.node ? registry.key(identity.node) : report.packet.sender_prefix;
         row.sender_bytes = meshmon::packet_bytes(id, row.sender.data(), row.sender.size());
     } else if (report.direction == meshmon::Direction::Tx && report.packet.flood() && report.packet.hops.empty()) {
         // A zero-hop Flood TX can be the origin. Do not equate receivers or forwarding relays with senders.

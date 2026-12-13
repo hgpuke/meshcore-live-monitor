@@ -1,5 +1,23 @@
 # Fortsättning
 
+## Minnesmappat nodregister
+
+ESP32 migrerar SD:s `nodes-lpi.json` till `nodes-lpi.mnr` och behåller JSON-originalet. Flashpartitionsfilen måste flashas första gången. `nodes` ligger på `0x310000`, efter oförändrad NVS och 3 MiB app-partition. Inget SD-kort behöver formateras. Vid avbruten flashskrivning återställs läskopian från den validerade SD-filen. Inkommande MQTT-metadata syns direkt, medan journalen sparas ungefär var 30:e sekund. Sammanfogning startas utanför mottagningskedjan efter en trafikpaus eller vid CoreScope-synk.
+
+QEMU-provet använde ESP32/Xtensa, en minnesmappad flashpartition och separat FAT-lagring för sammanslagning. Värdena anger faktisk förbrukning av internt heap i provet, i byte. Markörkolumnen är ett uppmätt maxfall med alla noder i kartutsnittet. Ändringsbufferten för 32 poster kostade ytterligare 4 868 B vid varje storlek.
+
+| Noder | Register och aktivitet | Alla markörer | Extra topp vid sammanslagning |
+|---:|---:|---:|---:|
+| 150 | 2 652 | 1 220 | 6 048 |
+| 500 | 8 372 | 4 100 | 7 488 |
+| 1 000 | 16 692 | 8 196 | 9 536 |
+| 2 000 | 32 816 | 16 388 | 13 808 |
+
+Flashkopiering använde ytterligare 8 884 B under en separat fas i provet. HTTPS, MQTT och kartresurser låg utanför mätningen. Exakta nyckeluppslag och uppslag på tre byte tog i snitt cirka 3 respektive 4 µs i emulatorn. Avbrott mellan flashradering och skrivning följt av återinläsning från FAT verifierades för samtliga storlekar. Replay gav 127 rapporter, 26 händelser och fortsatt 100 geografiska länkar med ESP32-gränserna. Samtliga 83 Linuxlänkar hade samma evidensklass.
+
+Hårdvarutest på FNK0114S. Flasha enligt `build-fnk0114s-urban/flash_args`, inklusive partitionstabellen. Starta med befintligt SD-kort och kontrollera `Migrated … nodes`, `Node flash refreshed` och att nodpanelen fungerar även efter omstart. Kör med detaljkartan aktiv och kontrollera `queue_full`, `Node registry admissions rejected`, `internal_free`, `internal_largest` och `main_stack_unused_min` vid uppstart, CoreScope-synk och återanslutning. Mät särskilt SD-tiden under sammanslagning med aktiv trafik. Provet kördes utan fysisk display eller aktiv MQTT.
+
+
 Linuxprototypen är byggd. Från projektkatalogen startar `./build/meshcore-monitor --speed 10` Replay och `./build/meshcore-monitor --live` försöker ansluta till Meshat.
 
 Emulatorn startar med ljust tema. **T** växlar mellan ljust och mörkt. Vyn sparar upp till 256 geografiska trafikspår. Linje eller ring och kontrastkant blandas först ihop med fasta färger. Spåret tonar sedan linjärt från 100 till 0 procents opacitet under 180 sekunder enligt `trace_lifetime_ms` i `src/linux/scene.cpp`. Ny aktivitet i endera riktningen återställer opaciteten och behåller den aktiva spårfärgen. En verifierad länk är heldragen och en härledd länk är streckad.

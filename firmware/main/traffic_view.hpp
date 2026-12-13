@@ -14,6 +14,7 @@ public:
     uint32_t animation_rejections() const { return animation_rejections_; }
     void on_link(const meshmon::Link& link, const meshmon::Viewport& view, int64_t now);
     void navigate(const meshmon::Viewport& view, bool redraw = true);
+    explicit TrafficView(const meshmon::Registry& registry) : registry_(registry) {}
     bool navigating() const { return nav_cursor_ < cols * rows; }
     void damage_marker(meshmon::Point point);
     bool advance(int64_t now);
@@ -28,8 +29,8 @@ private:
     };
     struct Stroke {
         uint64_t event = 0;
-        const meshmon::Node* from = nullptr;
-        const meshmon::Node* to = nullptr;
+        meshmon::NodeId from = 0;
+        meshmon::NodeId to = 0;
         CachedPoint a, b;
         uint32_t start = 0;
         meshmon::Evidence evidence{};
@@ -42,6 +43,7 @@ private:
 
     void damage(const lv_area_t& area);
     void damage(const Stroke& stroke, bool trace);
+    const meshmon::Registry& registry_;
     std::array<Stroke, 80> traces_{};
     std::array<Stroke, 12> trails_{};
     std::bitset<cols * rows> dirty_{};

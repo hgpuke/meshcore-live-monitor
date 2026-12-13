@@ -99,9 +99,10 @@ void TrafficView::damage(const Stroke& stroke, bool trace) {
 void TrafficView::navigate(const Viewport& view, bool redraw) {
     const auto project = [&](auto& strokes) {
         for (auto& stroke : strokes) {
-            if (!stroke.from) continue;
-            stroke.a = CachedPoint::from(view.screen(web_mercator(*stroke.from->location)));
-            stroke.b = CachedPoint::from(view.screen(web_mercator(*stroke.to->location)));
+            const auto a = registry_.location(stroke.from), b = registry_.location(stroke.to);
+            if (!a || !b) continue;
+            stroke.a = CachedPoint::from(view.screen(web_mercator(*a)));
+            stroke.b = CachedPoint::from(view.screen(web_mercator(*b)));
         }
     };
     project(traces_);
@@ -135,8 +136,9 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
         }
         return;
     }
-    if (!link.from->location || !link.to->location) return;
-    const auto from = web_mercator(*link.from->location), to = web_mercator(*link.to->location);
+    const auto a = registry_.location(link.from), b = registry_.location(link.to);
+    if (!a || !b) return;
+    const auto from = web_mercator(*a), to = web_mercator(*b);
     const Stroke stroke{link.event, link.from, link.to, CachedPoint::from(view.screen(from)),
                         CachedPoint::from(view.screen(to)), static_cast<uint32_t>(now), link.evidence};
     if (link.evidence != Evidence::Remaining) {
