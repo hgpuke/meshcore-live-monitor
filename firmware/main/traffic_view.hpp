@@ -44,8 +44,8 @@ private:
     void damage(const lv_area_t& area);
     void damage(const Stroke& stroke, bool trace);
     const meshmon::Registry& registry_;
-    std::array<Stroke, 80> traces_{};
-    std::array<Stroke, 12> trails_{};
+    std::array<Stroke, 512> traces_{};
+    std::array<Stroke, 32> trails_{};
     std::bitset<cols * rows> dirty_{};
     lv_obj_t* object_ = nullptr;
     int64_t now_ = 0;

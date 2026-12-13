@@ -1,5 +1,11 @@
 # Fortsättning
 
+## Trafikkapacitet på FNK0114S
+
+Hårdvarutestet av `0c12d42` gav 82 744 B ledigt internt heap, 77 824 B största block, 62 556 B lägsta heap och `queue_full=0` efter fem minuter med 149 noder. Både spår och animationer nådde sina platsgränser. Firmware har nu 512 trafikspår och 32 animationer, med samma uttoning över 180 sekunder.
+
+Den länkade ESP32-filen visar **18 080 B extra statiskt DRAM**. `TrafficView` växte från 3 736 till 21 816 B med 40 B per plats. Sorteringsfunktionens stackram ökade från 352 till 2 080 B för spår och från 96 till 176 B för animationer. Anropen körs i följd på den befintliga appstacken på 8 192 B. Firmware byggdes och de fyra CTest-testerna passerade. Vid hårdvarutest med tät trafik, följ särskilt avvisade spår och animationer, `main_stack_unused_min` och omritningstiden.
+
 ## Minnesmappat nodregister
 
 ESP32 migrerar SD:s `nodes-lpi.json` till `nodes-lpi.mnr` och behåller JSON-originalet. Flashpartitionsfilen måste flashas första gången. `nodes` ligger på `0x310000`, efter oförändrad NVS och 3 MiB app-partition. Inget SD-kort behöver formateras. Vid avbruten flashskrivning återställs läskopian från den validerade SD-filen. Inkommande MQTT-metadata syns direkt, medan journalen sparas ungefär var 30:e sekund. Sammanfogning startas utanför mottagningskedjan efter en trafikpaus eller vid CoreScope-synk.
