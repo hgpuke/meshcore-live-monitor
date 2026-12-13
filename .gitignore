@@ -9,6 +9,9 @@ wifi.txt
 
 # Local releases, private development state and captures
 /dist/
+/logs/
+/sd-card/
+/PROJECT_STATUS.md
 /NEXT_TASK.md
 *.log
 *.jsonl
@@ -31,6 +34,10 @@ wifi.txt.*
 touch.cal
 nodes-lpi.json
 nodes-lpi.json.*
+nodes-lpi.mnr
+nodes-lpi.mnr.*
+nodes-lpi.changes
+nodes-lpi.http
 chat6.*
 pk6.*
 /sdcard/MAP-LICENSE.txt

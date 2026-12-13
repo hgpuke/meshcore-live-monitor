@@ -1,5 +1,13 @@
 # Fortsättning
 
+## GitHub-förberedelser för 1.0 Beta
+
+Produktionsbasen är `8bc4c0f`. Den rena källexporten ligger i `dist/github-source-v1.0-beta/` och har en enda commit, `8166e9f`. Den lokala utvecklingshistoriken finns kvar i `.git-local` och säkerhetskopian i `dist/private-preview/meshcore-live-monitor-8bc4c0f.bundle`. Projektägaren har godkänt MIT och befintlig copyrighttext.
+
+Firmware och Linux byggdes från en separat ren klon. Produktionsfiler och SDK-konfiguration jämfördes med långtidstestbygget. De fyra befintliga testerna passerade och Linux-replay gav 127 rapporter, 26 händelser och 83 länkar. Distributionsfilerna finns i `dist/v1.0-beta-8bc4c0f/`. Den sammanslagna flashbilden innehåller nodpartitionen på `0x310000`. SD-arkivet innehåller 189 detaljblad och regionbladets URB1 med CRC `546d6e98`. Kontrollsummor, kartmanifest och filinnehåll verifierades.
+
+Det nya GitHub-repositoryt `hgpuke/meshcore-live-monitor` är privat. Inför publicering återstår långtidsgodkännande, fysisk provinstallation av den sammanslagna bilden och avstämning av tjänstevillkoren för betatrafik och CoreScope. Läs `docs/PUBLISHING.md` före offentliggörande.
+
 ## Trafikkapacitet på FNK0114S
 
 Hårdvarutestet av `0c12d42` gav 82 744 B ledigt internt heap, 77 824 B största block, 62 556 B lägsta heap och `queue_full=0` efter fem minuter med 149 noder. Både spår och animationer nådde sina platsgränser. Firmware har nu 512 trafikspår och 32 animationer, med samma uttoning över 180 sekunder.

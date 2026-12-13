@@ -17,11 +17,22 @@
 - Pakettyp, routing, hopplängd och hash härleds från `raw`. Hashen är åtta byte av SHA-256 över typ och payload, med det särskilda längdfältet för TRACE. Vissa observatörer återger råpaketet före ett relähopp tillsammans med den rapporterade längden efter hoppet. En sådan TX-rapport kan fortfarande bidra med råpaketets väg.
 - Trafikmotorn samlar observationer under 20 sekunder från första rapporten för samma hash och routingfamilj. Flood lagrar observerade grenar. Direct använder den kvarvarande vägen och ett observerat suffix som stöd för slutsatser om förbrukade hopp. TRACE-ramar räknas medan SNR-fältet undantas från vägberäkning.
 - Verifierade länkar har stöd från matchande TX/RX eller från en signerad ADVERT som rapporterats utan relähopp. Härledda länkar använder identifierade, intilliggande noder i den observerade vägen. Kvarvarande Direct-hopp visas streckade. En tvetydig identitet eller saknad position lämnar en lucka.
-- Linux har plats för 24 aktiva pakethändelser, 16 observationer och 112 länkar per händelse, 48 MQTT-meddelanden i kön och 128 spår i vyn. MQTT körs i en egen tråd. Huvudtråden äger registret, trafikmotorn och all LVGL-användning.
+- Linux har plats för 24 aktiva pakethändelser, 16 observationer och 112 länkar per händelse, 48 MQTT-meddelanden i kön, 128 animerade objekt och 256 kvarvarande spår i vyn. MQTT körs i en egen tråd. Huvudtråden äger registret, trafikmotorn och all LVGL-användning.
+
+### Trafikvisning på FNK0114S
+
+Firmware håller upp till 512 geografiska spår och 32 animationer i separata
+buffertar. Spåren tonar ut på 180 sekunder. En full animationsbuffert kan
+utelämna en animation samtidigt som motsvarande spår sparas. Visuella
+kapacitetsavslag har egna räknare, skilda från MQTT-kön och ruttmotorn.
 
 ## Karta
 
-`map/lpi.geojson` är ett litet regionalt utdrag ur Natural Earth 1:10m. Det innehåller kust, sjöar, större vägar och utvalda ortnamn. `tools/make_map.py` triangulerar ytor och skriver LPM2. Formatet använder ett Web Mercator-rutnät med 2²⁰ enheter per världskant. Filen innehåller kartans origo, omfattning och separata lager av trianglar, linjer och namn. Punkterna lagras som 16-bitars lokala koordinater. Standardkartan tar cirka 11 KiB. LVGL ritar kartan och animationslagret med en partiell RGB565-buffert.
+`map/lpi.geojson` är ett litet regionalt utdrag ur Natural Earth 1:10m. Det innehåller kust, sjöar, större vägar och utvalda ortnamn. `tools/make_map.py` triangulerar ytor och skriver LPM2. Formatet använder ett Web Mercator-rutnät med 2²⁰ enheter per världskant. Filen innehåller kartans origo, omfattning och separata lager av trianglar, linjer och namn. Punkterna lagras som 16-bitars lokala koordinater. Linux kan bygga detta enkla regionblad separat. Releasepaketet för FNK0114S
+använder ett regionblad och 189 detaljblad från ett LPM2-bibliotek. Tillägget
+URB1 innehåller SCB:s tätortsytor och reservcirklar. SD-underhållet validerar
+manifest, filmängd och CRC före aktivering i en separat A/B-plats. LVGL
+ritar med en partiell RGB565-buffert.
 
 ## Referenser
 

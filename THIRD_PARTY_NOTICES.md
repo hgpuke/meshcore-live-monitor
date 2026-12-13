@@ -30,16 +30,15 @@ this distribution.
 
 - **© OpenStreetMap contributors.** The detailed LPM2 files are an ODbL 1.0
   derivative database and are provided in machine-readable form in
-  [sdcard/ostergotland](sdcard/ostergotland) and the SD archive. The source is
+  the release source tree at `sdcard/ostergotland/` and the SD archive. The source is
   Geofabrik's Sweden extract dated 2026-12-10, with preserved Linköping detail.
   OSM supplies the mapped district boundaries. [OSM attribution](https://www.openstreetmap.org/copyright), [ODbL 1.0](LICENSES/ODbL-1.0.txt), [Geofabrik Sweden](https://download.geofabrik.de/europe/sweden.html)
 - **Statistics Sweden (SCB).** Statistical Urban Areas 2025, CC0 1.0, supplies
-  settlement coverage and statistical names. [SCB data](https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/statistiska-tatorter/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
-- **Made with Natural Earth.** The regional fallback uses public-domain Natural
-  Earth vectors. [Natural Earth terms](https://www.naturalearthdata.com/about/terms-of-use/)
+  settlement coverage, names and the URB1 settlement geometry. [SCB data](https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/statistiska-tatorter/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
+- **Made with Natural Earth.** The regional base uses public-domain Natural Earth vectors. The URB1
+  overlay on that map is derived from SCB data. [Natural Earth terms](https://www.naturalearthdata.com/about/terms-of-use/)
 
-The map manifest's original attribution is included as
-[maps/a/MAP-LICENSE.txt in the SD archive](sdcard/ostergotland/MAP-LICENSE.txt).
+The SD archive includes `maps/a/MAP-LICENSE.txt` and the ODbL license text.
 The map generators and source references are in
 [tools](tools). Map releases use the published LPM2 database directly.
 Historical input extracts may differ from the latest download. A first-boot
