@@ -5,6 +5,9 @@ och ett WiFi-nät på 2,4 GHz med internetåtkomst. FNK0114S är den enda
 verifierade kortmodellen. Du installerar med nedladdade filer och ett
 flashverktyg. ESP-IDF och programmering behövs inte.
 
+Se [användarhandledningen](USER_GUIDE.sv.md) för kartan, chatten,
+paketmonitorn, statistiken och inställningarna.
+
 ## Ladda ner och kontrollera
 
 Hämta `meshcore-live-monitor-v1.0-beta-fnk0114s.bin`, SD-arkivet
