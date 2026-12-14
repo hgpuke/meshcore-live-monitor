@@ -238,3 +238,11 @@ och alla fyra CTest-tester godkända.
 Flasha från `build-fnk0114s-urban`. Kontrollera `regional CRC=546d6e98`,
 `(URB1)` och antalen i diagnostiken. Samma provpaket kan ligga kvar på
 SD-kortet. Publiceringspaketet väntar på hårdvarugodkännande.
+
+## Wi-Fi-felsökning, etapp 1
+
+`logs/traces512-20261214-141618.log` från betan visar första långvariga MQTT-avbrottet efter 1:50:33. Före första omstarten registrerades ingen Wi-Fi-frånkoppling eller förlorad IPv4. Efter avbrottet kom 280 anslutningstimeouter och 82 DNS-fel, med en kort lyckad prenumeration vid 2:44:56. Lägsta rapporterade interna heap var 32 520 B och `queue_full=0`. Efter omstart dominerade `WIFI_REASON_AUTH_EXPIRE` före IP-tilldelning. Första omstarten fick IPv4 efter 8:09 och påbörjade CoreScope. Nästa körning hade ännu ingen IPv4 i den analyserade delen. De två omstarterna föregicks av avbrott i seriell inläsning, så resetorsak saknas. Orsaken till det ursprungliga nätavbrottet kan inte fastställas från loggen.
+
+ESP-IDF 6.1 och ESP-MQTT 1.1.0 bekräftar att `Ready` följer IP-händelser utan en aktiv statuskontroll, att appen saknar egen timeout för `Connecting` och att MQTT-klienten får återansluta vid utebliven Wi-Fi. Standard för Wi-Fi-strömsparläge är `WIFI_PS_MIN_MODEM`. Atomics och länkgeneration skyddar enskilda värden, men kontrollen av länken och efterföljande MQTT-åtgärder är inte atomiska tillsammans. En försenad frånkopplingsbegäran kan nå en ny session. Loggen visar ännu inget sådant förlopp.
+
+Bygg lokalt med `idf.py -C firmware -B "$PWD/build-fnk0114s-wifi-diag" -DMESHMON_WIFI_DIAGNOSTICS=ON build`. På kort med betans partitionstabell används `idf.py -C firmware -B "$PWD/build-fnk0114s-wifi-diag" -p /dev/ttyUSB0 app-flash monitor`. `netdiag` är aktiv även i normal loggning och visar anslutningsförsök, stations- och IP-händelser, tillståndsövergångar, nät- och heapstatus vid MQTT-fel samt DNS och en nätöversikt var 60:e sekund. Kretsens Wi-Fi- och MQTT-beteende är detsamma som i betan. Samla loggen från uppstart till eventuell återhämtning. Maskera BSSID och adresser innan loggen delas offentligt.

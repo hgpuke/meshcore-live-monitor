@@ -2,6 +2,13 @@
 #include "memory.hpp"
 #include "core/traffic.hpp"
 
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+#include "wifi_diagnostics.hpp"
+#define NET_LOG(...) ESP_LOGI(netdiag::tag, __VA_ARGS__)
+#else
+#define NET_LOG(...) do {} while (false)
+#endif
+
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_netif_sntp.h"
@@ -59,6 +66,63 @@ std::atomic<uint32_t> written{0}, read{0};
 
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+std::atomic<uint32_t> wifi_attempt{0};
+std::atomic<bool> sample_requested{true};
+uint32_t mqtt_attempt = 0; // MQTT task only, including across client restarts.
+bool mqtt_error_sampled = false;
+
+const char* state_name(Link state) {
+    constexpr const char* names[] = {"Config", "Connecting", "Ready", "Down", "Error"};
+    return names[static_cast<unsigned>(state)];
+}
+
+const char* state_name(Broker state) {
+    constexpr const char* names[] = {"Down", "Connecting", "Subscribing", "Online"};
+    return names[static_cast<unsigned>(state)];
+}
+
+void on_netdiag(void*, esp_event_base_t base, int32_t event, void* data) {
+    netdiag::event(station, base, event, data, wifi_attempt.load());
+    if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) sample_requested = true;
+}
+
+void poll_netdiag() {
+    static uint32_t sampled_at = 0;
+    constexpr auto interval_ms = 60'000;
+    if (!station) return;
+    const auto now = now_ms();
+    if (!sample_requested.load() && now - sampled_at < interval_ms) return;
+    sample_requested = false;
+    sampled_at = now;
+    NET_LOG("WiFi sample state=%s mqtt=%s time_ready=%d paused=%d generation=%" PRIu32,
+            state_name(wifi.load()), state_name(broker.load()), time_ready.load(), stopping.load(), link_generation.load());
+    netdiag::sample(station, "WiFi sample", wifi_attempt.load());
+    // DNS getters run through the TCP/IP task. Keep them out of MQTT and Wi-Fi callbacks.
+    netdiag::dns(station);
+}
+
+void sample_mqtt_network(const char* cause) {
+    NET_LOG("MQTT %s attempt=%" PRIu32 " wifi=%s time_ready=%d paused=%d disconnect_pending=%d "
+            "generation=%" PRIu32 "/%" PRIu32 " internal_free=%zu internal_largest=%zu internal_min=%zu",
+            cause, mqtt_attempt, state_name(wifi.load()), time_ready.load(), stopping.load(), disconnect_requested.load(),
+            mqtt_generation.load(), link_generation.load(), heap_caps_get_free_size(internal),
+            heap_caps_get_largest_free_block(internal), heap_caps_get_minimum_free_size(internal));
+    netdiag::sample(station, cause, mqtt_attempt);
+}
+#endif
+
+template<class State>
+void set_state(std::atomic<State>& state, State next, [[maybe_unused]] const char* layer,
+               [[maybe_unused]] const char* cause) {
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+    const auto previous = state.exchange(next);
+    if (previous != next) NET_LOG("%s state %s -> %s cause=%s", layer, state_name(previous), state_name(next), cause);
+#else
+    state = next;
+#endif
+}
+
 bool read_line(FILE* file, uint8_t* result, size_t capacity) {
     char line[67]; // Up to 64 bytes followed by CRLF and NUL.
     if (!std::fgets(line, sizeof line, file)) return false;
@@ -94,25 +158,30 @@ void on_wifi(void*, esp_event_base_t base, int32_t event, void* data) {
     if (disconnected || lost_ip) {
         ++link_generation;
         last_wifi_failure = now_ms();
-        wifi = Link::Down;
-        broker = Broker::Down;
+        const char* cause = disconnected ? "STA_DISCONNECTED" : "STA_LOST_IP";
+        set_state(wifi, Link::Down, "WiFi", cause);
+        set_state(broker, Broker::Down, "MQTT", cause);
         if (disconnected) {
             ESP_LOGI(tag, "WiFi disconnected, reason=%u",
                      static_cast<unsigned>(static_cast<wifi_event_sta_disconnected_t*>(data)->reason));
         } else {
             ESP_LOGW(tag, "WiFi lost IPv4");
-            esp_wifi_disconnect();
+            [[maybe_unused]] const auto result = esp_wifi_disconnect();
+            NET_LOG("WiFi disconnect requested by STA_LOST_IP result=%s", esp_err_to_name(result));
         }
         disconnect_requested = true;
     } else if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) {
-        if (wifi == Link::Ready) return;
+        if (wifi == Link::Ready) {
+            NET_LOG("WiFi STA_GOT_IP while already Ready; no application state change");
+            return;
+        }
         ESP_LOGI(tag, "WiFi connected (IPv4)");
         memory("WiFi heap");
         if (!time_ready) {
             const auto result = esp_netif_sntp_start();
             if (result != ESP_OK) ESP_LOGE(tag, "NTP start: %s", esp_err_to_name(result));
         }
-        wifi = Link::Ready;
+        set_state(wifi, Link::Ready, "WiFi", "STA_GOT_IP");
     }
 }
 
@@ -238,11 +307,20 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
     const auto* event = static_cast<esp_mqtt_event_t*>(data);
     switch (id) {
     case MQTT_EVENT_BEFORE_CONNECT:
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+        ++mqtt_attempt;
+        mqtt_error_sampled = false;
+#endif
         mqtt_generation = link_generation.load();
-        broker = Broker::Connecting;
+        NET_LOG("MQTT attempt=%" PRIu32 " before_connect wifi=%s generation=%" PRIu32,
+                mqtt_attempt, state_name(wifi.load()), mqtt_generation.load());
+        set_state(broker, Broker::Connecting, "MQTT", "BEFORE_CONNECT");
         break;
     case MQTT_EVENT_CONNECTED:
+        NET_LOG("MQTT attempt=%" PRIu32 " TLS/CONNACK OK", mqtt_attempt);
         if (!current_link()) {
+            NET_LOG("MQTT attempt=%" PRIu32 " connection ignored wifi=%s generation=%" PRIu32 "/%" PRIu32,
+                    mqtt_attempt, state_name(wifi.load()), mqtt_generation.load(), link_generation.load());
             esp_mqtt_client_disconnect(event->client);
             break;
         }
@@ -251,18 +329,27 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
         subscribe_id = esp_mqtt_client_subscribe(event->client, meshmon::mqtt_topic, 0);
         if (subscribe_id < 0) {
             ESP_LOGW(tag, "MQTT subscribe request failed");
-            broker = Broker::Down;
+            set_state(broker, Broker::Down, "MQTT", "subscribe request failed");
             esp_mqtt_client_disconnect(event->client);
         } else {
             subscription_started = now_ms();
-            broker = Broker::Subscribing;
+            set_state(broker, Broker::Subscribing, "MQTT", "subscribe sent");
         }
         break;
     case MQTT_EVENT_SUBSCRIBED: {
-        if (!current_link() || event->msg_id != subscribe_id) break;
+        if (!current_link() || event->msg_id != subscribe_id) {
+            NET_LOG("MQTT attempt=%" PRIu32 " SUBACK ignored msg_id=%d expected_id=%d wifi=%s generation=%" PRIu32 "/%" PRIu32,
+                    mqtt_attempt, event->msg_id, subscribe_id, state_name(wifi.load()), mqtt_generation.load(),
+                    link_generation.load());
+            break;
+        }
         const bool granted = event->data_len == 1 && event->data && event->data[0] == 0;
         auto expected = Broker::Subscribing;
-        if (!broker.compare_exchange_strong(expected, granted ? Broker::Online : Broker::Down)) break;
+        if (!broker.compare_exchange_strong(expected, granted ? Broker::Online : Broker::Down)) {
+            NET_LOG("MQTT attempt=%" PRIu32 " SUBACK ignored state=%s", mqtt_attempt, state_name(expected));
+            break;
+        }
+        NET_LOG("MQTT state Subscribing -> %s cause=SUBACK attempt=%" PRIu32, granted ? "Online" : "Down", mqtt_attempt);
         if (granted) {
             ESP_LOGI(tag, "MQTT/TLS subscribed");
             memory("MQTT subscription confirmed");
@@ -286,16 +373,24 @@ void on_mqtt(void*, esp_event_base_t, int32_t id, void* data) {
         break;
     case MQTT_EVENT_DISCONNECTED:
         abandon_message();
-        broker = Broker::Down;
+        set_state(broker, Broker::Down, "MQTT", "DISCONNECTED");
         ESP_LOGI(tag, "MQTT disconnected");
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+        // Keepalive failures can raise DISCONNECTED without a preceding ERROR.
+        if (!mqtt_error_sampled) sample_mqtt_network("DISCONNECTED");
+#endif
         break;
     case MQTT_EVENT_ERROR:
-        broker = Broker::Down;
+        set_state(broker, Broker::Down, "MQTT", "ERROR");
         if (const auto* error = event->error_handle) {
             ESP_LOGW(tag, "MQTT error: type=%d connack=%d tls=0x%x stack=0x%x verify=0x%x errno=%d",
                      error->error_type, error->connect_return_code, error->esp_tls_last_esp_err,
                      error->esp_tls_stack_err, error->esp_tls_cert_verify_flags, error->esp_transport_sock_errno);
         }
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+        sample_mqtt_network("ERROR");
+        mqtt_error_sampled = true;
+#endif
         break;
     default:
         break;
@@ -316,7 +411,10 @@ bool start_mqtt() {
     config.network.timeout_ms = 5000;
     config.buffer.size = 2048;
     auto mqtt = esp_mqtt_client_init(&config);
-    if (!mqtt) return false;
+    if (!mqtt) {
+        NET_LOG("MQTT client init failed");
+        return false;
+    }
     auto result = esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, on_mqtt, nullptr);
     if (result == ESP_OK) result = esp_mqtt_client_start(mqtt);
     if (result == ESP_OK) {
@@ -351,17 +449,32 @@ esp_err_t init_wifi(wifi_config_t& config) {
     if (result == ESP_OK) result = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi, nullptr);
     if (result == ESP_OK) result = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, nullptr);
     if (result == ESP_OK) result = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_wifi, nullptr);
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+    if (result == ESP_OK) {
+        NET_LOG("WiFi diagnostics active, sample interval=60 s");
+        const auto wifi_observer = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_netdiag, nullptr);
+        const auto ip_observer = esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_netdiag, nullptr);
+        if (wifi_observer != ESP_OK || ip_observer != ESP_OK)
+            ESP_LOGW(netdiag::tag, "Event observer registration WiFi=%s IP=%s",
+                     esp_err_to_name(wifi_observer), esp_err_to_name(ip_observer));
+    }
+#endif
     if (result == ESP_OK) result = esp_wifi_start();
     return result;
 }
 
 void connect_wifi() {
-    wifi = Link::Connecting;
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+    const auto attempt = ++wifi_attempt;
+    NET_LOG("WiFi attempt=%" PRIu32 " esp_wifi_connect start", attempt);
+#endif
+    set_state(wifi, Link::Connecting, "WiFi", "connect request");
     const auto result = esp_wifi_connect();
+    NET_LOG("WiFi attempt=%" PRIu32 " esp_wifi_connect result=%s", attempt, esp_err_to_name(result));
     if (result != ESP_OK) {
         ESP_LOGW(tag, "WiFi connect: %s", esp_err_to_name(result));
         last_wifi_failure = now_ms();
-        wifi = Link::Down;
+        set_state(wifi, Link::Down, "WiFi", "connect request failed");
     }
 }
 } // namespace
@@ -374,7 +487,7 @@ void start() {
     }
     const auto result = init_wifi(config);
     if (result != ESP_OK) {
-        wifi = Link::Error;
+        set_state(wifi, Link::Error, "WiFi", "init failed");
         ESP_LOGE(tag, "WiFi init: %s", esp_err_to_name(result));
         memory("WiFi init failed");
         return;
@@ -383,6 +496,7 @@ void start() {
 }
 
 void pause_mqtt(bool paused) {
+    if (mqtt_paused != paused) NET_LOG("MQTT pause=%d", paused);
     mqtt_paused = paused;
     stopping = paused;
     if (!paused) return;
@@ -390,7 +504,7 @@ void pause_mqtt(bool paused) {
         esp_mqtt_client_destroy(client);  // Stops and joins the MQTT task, then releases TLS.
         client = nullptr;
     }
-    broker = Broker::Down;
+    set_state(broker, Broker::Down, "MQTT", "paused by app");
     abandon_message();
 }
 
@@ -409,7 +523,10 @@ bool ip_address(char* text, size_t capacity) {
 Status poll() {
     static uint32_t last_mqtt_failure = 0;
     static bool mqtt_start_failed = false;
-    if (disconnect_requested.exchange(false) && client) esp_mqtt_client_disconnect(client);
+    if (disconnect_requested.exchange(false) && client) {
+        [[maybe_unused]] const auto result = esp_mqtt_client_disconnect(client);
+        NET_LOG("MQTT disconnect requested by app after link loss result=%s", esp_err_to_name(result));
+    }
     if (wifi == Link::Down) {
         const auto failure = last_wifi_failure.load();
         if (now_ms() - failure >= retry_ms) connect_wifi();
@@ -440,6 +557,7 @@ Status poll() {
             const auto sent = subscription_started.load();
             if (state == Broker::Subscribing && now_ms() - sent >= suback_timeout_ms) {
                 if (broker.compare_exchange_strong(state, Broker::Down)) {
+                    NET_LOG("MQTT state Subscribing -> Down cause=SUBACK timeout");
                     ESP_LOGW(tag, "MQTT SUBACK timeout");
                     esp_mqtt_client_disconnect(client);
                 }
@@ -453,6 +571,9 @@ Status poll() {
         }
         break;
     }
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+    poll_netdiag();
+#endif
     return {wifi_text, mqtt_text, reports, filtered, queue_full, oversized, malformed, interrupted, queue_peak};
 }
 
