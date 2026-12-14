@@ -1,6 +1,10 @@
 #include "diagnostics.hpp"
 #include "memory.hpp"
 
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+#include "wifi_diagnostics.hpp"
+#endif
+
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -14,6 +18,9 @@ std::atomic<bool> detailed{false};
 void apply(bool enabled) {
     esp_log_level_set("*", enabled ? ESP_LOG_INFO : ESP_LOG_WARN);
     esp_log_level_set(tag, ESP_LOG_INFO);
+#ifdef MESHMON_WIFI_DIAGNOSTICS
+    esp_log_level_set(live::netdiag::tag, ESP_LOG_INFO);
+#endif
     detailed = enabled;
 }
 }
