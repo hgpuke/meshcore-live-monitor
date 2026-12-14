@@ -252,3 +252,5 @@ Första hårdvaruloggen från diagnostikbygget matchade rätt ELF men saknade `n
 Displayen fick IPv4 på telefonens hotspot efter att ett avslutande mellanslag i hotspottens namn tagits bort. Wi-Fi höll sig anslutet under testet, medan MQTT fick anslutningstimeout och CoreScope fick ett avbrutet HTTP-svar. Laptopen fick senare TLS, CONNACK och SUBACK via samma hotspot.
 
 I diagnostikbygget tar USB-serieporten på 115 200 baud emot `net ping` (tre IPv4 ICMP-ekon till gateway), `net dns` (IPv4-uppslagning av `mqtt.meshat.se`) och `net tcp` (TCP till `92.33.253.119:8883` och därefter första uppslagna IPv4-adressen). Kör ett kommando i taget via `idf.py monitor`. `netdiag` visar returvärden, errno och tider i mikrosekunder. En tillfällig uppgift kör varje prov utan att pausa MQTT. Provgränserna gäller endast provens egna sockets. Hotspot väljs som tidigare i `wifi.txt`.
+
+Vid mycket loggtrafik, stäng `idf.py monitor` och kör `python tools/netprobe_console.py` i ESP-IDF-miljön. Konsolen skickar ingen reset och visar kommandon med lokalt eko samt enbart provsvar. Alla mottagna serierader sparas i en ny fil under `logs/`. Avsluta med `exit`.
