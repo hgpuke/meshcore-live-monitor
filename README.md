@@ -18,7 +18,6 @@ Keep map attribution visible and remove location metadata and private traffic.
 
 ## What it shows
 <img width="1688" height="996" alt="image" src="https://github.com/user-attachments/assets/91ba13aa-cee1-45c5-9264-314df7b6f2a3" />
-
 - Live geographic traffic traces. Solid lines distinguish observed links from
   dashed inferred links. On FNK0114S up to 512 traces fade over three minutes,
   with up to 32 simultaneous animations.
@@ -26,16 +25,12 @@ Keep map attribution visible and remove location metadata and private traffic.
   (Statistics Sweden, 2025), plus a regional overview. Settlement shading uses
   the SCB urban-area boundaries. Pan, zoom and save a home view.
 - Tap a node to inspect its identity, position and available RSSI and SNR.
+    <img width="1341" height="928" alt="image" src="https://github.com/user-attachments/assets/e9680013-fed7-4cc2-9314-eb706560bd0d" />
 - Read the Public Chat channel and browse the local chat history.
   <img width="1415" height="1008" alt="image" src="https://github.com/user-attachments/assets/d773293f-83b1-4e04-afd2-4b68350671f7" />
-
 - Inspect packet events, receiver observations and hexadecimal packet data.
   <img width="1460" height="1009" alt="image" src="https://github.com/user-attachments/assets/5dc8a5da-afd4-4869-a267-c2574e4cc4f4" />
-
 - View traffic statistics, including event counts over the last hour and day.
-  <img width="1341" height="928" alt="image" src="https://github.com/user-attachments/assets/e9680013-fed7-4cc2-9314-eb706560bd0d" />
-
-- View messages in the Public channel
 - Switch between light and dark themes. Packet and chat history stays on microSD.
 
 ## Install on the display
