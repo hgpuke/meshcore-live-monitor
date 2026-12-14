@@ -572,6 +572,7 @@ Status poll() {
         break;
     }
 #ifdef MESHMON_WIFI_DIAGNOSTICS
+    netdiag::poll_console(station);
     poll_netdiag();
 #endif
     return {wifi_text, mqtt_text, reports, filtered, queue_full, oversized, malformed, interrupted, queue_peak};

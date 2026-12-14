@@ -8,7 +8,7 @@ target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
 option(MESHMON_WIFI_DIAGNOSTICS "Build the Wi-Fi and MQTT diagnostic firmware" OFF)
 if(MESHMON_WIFI_DIAGNOSTICS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE MESHMON_WIFI_DIAGNOSTICS)
-    target_sources(${COMPONENT_LIB} PRIVATE "wifi_diagnostics.cpp")
+    target_sources(${COMPONENT_LIB} PRIVATE "wifi_diagnostics.cpp" "network_probes.cpp")
 endif()
 
 set(json_include "${CMAKE_CURRENT_LIST_DIR}/../../deps/json_include")
