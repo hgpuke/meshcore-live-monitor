@@ -26,11 +26,13 @@ if(NOT EXISTS "${json_include}/nlohmann/json.hpp")
     set(json_include "${CMAKE_BINARY_DIR}/deps/json_include")
     if(NOT EXISTS "${json_include}/nlohmann/json.hpp")
         file(MAKE_DIRECTORY "${json_include}/nlohmann")
+        set(json_header "${json_include}/nlohmann/json.hpp")
         file(DOWNLOAD
             https://raw.githubusercontent.com/nlohmann/json/v3.11.2/single_include/nlohmann/json.hpp
-            "${json_include}/nlohmann/json.hpp"
+            "${json_header}.part"
             EXPECTED_HASH SHA256=665fa14b8af3837966949e8eb0052d583e2ac105d3438baba9951785512cf921
             TLS_VERIFY ON TIMEOUT 30)
+        file(RENAME "${json_header}.part" "${json_header}")
     endif()
 endif()
 target_include_directories(${COMPONENT_LIB} SYSTEM PRIVATE "${json_include}")

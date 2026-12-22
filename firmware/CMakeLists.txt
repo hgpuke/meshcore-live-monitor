@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 
 set(MESHMON_BOARD FNK0114S CACHE STRING "Display board profile")
 set_property(CACHE MESHMON_BOARD PROPERTY STRINGS FNK0114S FNK0104N FNK0104S)
@@ -34,8 +37,7 @@ if(NOT EXISTS "${MESHMON_LVGL_SOURCE}/lvgl.h")
         URL https://github.com/lvgl/lvgl/archive/refs/tags/v9.5.0.tar.gz
         URL_HASH SHA256=34a955cdf3a2d005507b704e87357af669a114523b6d3f77b5344fdc68717bc6
         SOURCE_DIR "${CMAKE_BINARY_DIR}/deps/lvgl"
-        SOURCE_SUBDIR _idf_component
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        SOURCE_SUBDIR _idf_component)
     FetchContent_MakeAvailable(lvgl)
     file(REMOVE "${lvgl_SOURCE_DIR}/Kconfig")
     set(MESHMON_LVGL_SOURCE "${lvgl_SOURCE_DIR}")
