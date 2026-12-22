@@ -185,7 +185,7 @@ void TrafficView::on_link(const Link& link, const Viewport& view, int64_t now) {
     }
 }
 
-bool TrafficView::advance(int64_t now) {
+bool TrafficView::advance(int64_t now, size_t navigation_tile_rows) {
     for (auto& trace : traces_) {
         if (!trace.from) continue;
         const bool expired = age_at(now, trace.start) >= trace_lifetime_ms;
@@ -217,10 +217,13 @@ bool TrafficView::advance(int64_t now) {
     if (!object_) return false;
 
     if (navigating()) {
-        // A whole row of damage tiles fits the 480 x 16 RGB565 buffer.
+        // LVGL can split a band across both draw buffers and render the
+        // second part while the first one is in flight.
         auto band = tile_area(nav_cursor_);
+        const auto end = std::min(dirty_.size(), nav_cursor_ + cols * std::max<size_t>(1, navigation_tile_rows));
         band.x2 = Viewport::width - 1;
-        for (int col = 0; col < cols; ++col) dirty_.reset(nav_cursor_++);
+        band.y2 = tile_area(end - 1).y2;
+        while (nav_cursor_ < end) dirty_.reset(nav_cursor_++);
         lv_obj_invalidate_area(object_, &band);
         return true;
     }

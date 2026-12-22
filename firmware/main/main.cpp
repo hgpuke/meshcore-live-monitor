@@ -403,7 +403,7 @@ void render_traffic(int64_t now, live::Status status) {
         last_log = now;
     }
     const bool navigating = traffic_view.navigating();
-    if (traffic_view.advance(now)) {
+    if (traffic_view.advance(now, display::navigation_rows() / meshmon::graphics::tile_height)) {
         measured = {};
         measured.geometry_us = geometry_us_pending;
         geometry_us_pending = 0;

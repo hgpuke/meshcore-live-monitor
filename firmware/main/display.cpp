@@ -43,6 +43,7 @@ SemaphoreHandle_t transfer_done;
 Timing measured;
 int64_t started_us, finished_us;
 bool in_flight;
+size_t rows_per_batch;
 
 #if MESHMON_LCD_LEGACY
 volatile uint32_t lcd_clock_reg;
@@ -269,6 +270,7 @@ void init() {
     lv_display_set_buffers(lv_display, buffers[0], buffers[1], bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(lv_display, flush);
     lv_display_set_flush_wait_cb(lv_display, wait);
+    rows_per_batch = (buffers[1] ? 2 : 1) * (bytes / row_bytes);
     ESP_LOGI(tag, "LCD requested=%d Hz; RGB565 draw=%zu B x %d (%s), DMA staging=%zu B", board::lcd_hz,
              bytes, buffers[1] ? 2 : 1, draw_caps == dma_caps ? "internal" : "PSRAM", MESHMON_LCD_QSPI ? bytes : 0);
 }
@@ -277,6 +279,8 @@ void illuminate() {
     wait(nullptr);
     ESP_ERROR_CHECK(gpio_set_level(backlight, board::backlight_on));
 }
+
+size_t navigation_rows() { return rows_per_batch; }
 
 void reset_timing() { wait(nullptr); measured = {}; }
 Timing finish_timing() { wait(nullptr); return measured; }

@@ -17,7 +17,7 @@ public:
     explicit TrafficView(const meshmon::Registry& registry) : registry_(registry) {}
     bool navigating() const { return nav_cursor_ < cols * rows; }
     void damage_marker(meshmon::Point point);
-    bool advance(int64_t now);
+    bool advance(int64_t now, size_t navigation_tile_rows = 1);
     void draw_links(lv_layer_t* layer, bool dark) const;
     void draw_pulses(lv_layer_t* layer, bool dark) const;
 

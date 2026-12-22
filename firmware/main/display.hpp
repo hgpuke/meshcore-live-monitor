@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace display {
@@ -11,6 +12,7 @@ struct Timing {
 void init();
 void illuminate();
 void log_clock();
+size_t navigation_rows();
 void reset_timing();
 Timing finish_timing();
 }
