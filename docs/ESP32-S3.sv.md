@@ -55,6 +55,24 @@ Kartavbilden har ett eget formatnummer, en paketversion, ett sorterat filindex o
 
 Den interna historiken roterar två segment per typ, med 768 paketobservationer och 192 chattmeddelanden per segment. Raderna behåller sin CRC. Firmware skriver normalt i batcher på högst 32 paket eller 8 meddelanden, senast efter cirka 15 sekunder medan loopen går, och tidigare när en batch är full. LittleFS sprider skrivningarna i sin partition. En pågående RAM-batch kan försvinna vid strömavbrott. Sätt i ett FAT32-kort före uppstart för längre historik och för att läsa en tidigare SD-historik. Firmware väljer då SD-historiken. De två historikerna slås inte ihop.
 
+## Paketera från källkod
+
+Katalogen `sdcard/ostergotland` i checkouten är källan för båda paketeringsverktygen. Den innehåller den regionala URB1-kartan och 189 detaljblad. Verktygen kontrollerar att den regionala URB1-sektionen ligger efter LPM2-kartans ortnamn och har rätt längd samt att filernas storlekar och CRC stämmer med manifestet.
+
+Efter bygget kan du skapa FNK0114S-avbilden, SD-arkivet och S3-kartavbilden från samma checkout. Kör från projektroten i ESP-IDF-miljön.
+
+```sh
+mkdir -p dist/board-review
+python tools/build_release.py --build "$PWD/build-FNK0114S" \
+    --output dist/board-review/fnk0114s --revision "$(git rev-parse HEAD)" \
+    --version v1.0-profile-review
+python tools/flash_s3.py --build "$PWD/build-FNK0104N" pack \
+    sdcard/ostergotland dist/board-review/maps.bin --version ostergotland-urb1-546d6e98
+python tools/flash_s3.py --build "$PWD/build-FNK0104S" verify dist/board-review/maps.bin
+```
+
+Samma S3-avbild används för FNK0104N och FNK0104S. Paketering av firmware och karta till en sammanslagen avbild beskrivs nedan.
+
 ## Installera eller uppdatera en S3-enhet
 
 Välj exakt kortmodell. Båda korten använder samma kartpaket och har olika firmware. Använd en USB-datakabel. Om seriell anslutning inte fungerar, håll BOOT nedtryckt medan du trycker på RESET och släpp sedan BOOT. Kortets enhetsnamn kan ändras efter omstart.
@@ -66,11 +84,11 @@ port=/dev/ttyACM0
 esptool --chip esp32s3 --port "$port" flash-id
 ```
 
-Vid separat förstagångsinstallation skriver du bootloader, partitionstabell och app från samma profilbygge. Skapa sedan kartavbilden från katalogen som innehåller `library.txt`, `MAP-LICENSE.txt`, `lpi.lpm` och detaljbladen. Du kan också använda katalogen `maps/a` från ett komplett befintligt URB1-paket.
+Vid separat förstagångsinstallation skriver du bootloader, partitionstabell och app från samma profilbygge. Skapa sedan kartavbilden från `sdcard/ostergotland` i checkouten. Som källa går det även att använda katalogen `maps/a` från ett komplett befintligt URB1-paket.
 
 ```sh
 idf.py -C firmware -B "$build" -DMESHMON_BOARD="$board" -p "$port" flash
-python tools/flash_s3.py --build "$build" pack /sökväg/till/maps/a maps.bin --version ostergotland-urb1
+python tools/flash_s3.py --build "$build" pack sdcard/ostergotland maps.bin --version ostergotland-urb1-546d6e98
 python tools/flash_s3.py --build "$build" verify maps.bin
 python tools/flash_s3.py --build "$build" flash-maps maps.bin --port "$port"
 ```

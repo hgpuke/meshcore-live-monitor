@@ -6,7 +6,7 @@ and history on a microSD card or in internal flash, depending on the board.
 The display operates independently over Wi-Fi.
 
 MeshCore Live Monitor is an independent hobby project and is unaffiliated with
-the MeshCore project. The first public release is planned as a beta.
+the MeshCore project. The first public release is a beta.
 
 <!--
 Maintainer photo slots (add only after the images are supplied):
@@ -36,7 +36,8 @@ Keep map attribution visible and remove location metadata and private traffic.
 ## Install on the display
 
 The ESP32-S3 profiles for **FNK0104N** and **FNK0104S** have internal maps,
-Wi-Fi provisioning and history. See the [S3 build and installation guide (Swedish)](docs/ESP32-S3.sv.md)
+Wi-Fi provisioning and history. Build these profiles from source for review.
+See the [S3 build and installation guide (Swedish)](docs/ESP32-S3.sv.md)
 and [test report (Swedish)](docs/BOARD_TESTS.sv.md) for their verification status.
 
 The previous beta was tested on **Freenove FNK0114S**, with an ESP32, 4 MiB flash,
