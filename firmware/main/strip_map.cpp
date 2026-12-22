@@ -19,8 +19,9 @@ bool ordered(MapPoint a, MapPoint b) {
 
 bool allocation_fits(size_t bytes, size_t block, StripMap::HeapCheck* failure) {
     if (!bytes) return true;
-    const StripMap::HeapCheck heap{heap_caps_get_free_size(internal), bytes + render_reserve,
-                                  heap_caps_get_largest_free_block(internal), block};
+    const auto caps = map_heap();
+    const StripMap::HeapCheck heap{heap_caps_get_free_size(caps), bytes + render_reserve,
+                                  heap_caps_get_largest_free_block(caps), block};
     if (heap.free >= heap.required && heap.largest >= heap.block) return true;
     if (failure) *failure = heap;
     return false;

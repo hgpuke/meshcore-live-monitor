@@ -13,20 +13,13 @@
 #include "detail_maps.hpp"
 #include "map_library.hpp"
 
-#include "driver/gpio.h"
-#include "driver/sdspi_host.h"
-#include "driver/spi_master.h"
-#include "esp_clk_tree.h"
-#include "esp_lcd_io_spi.h"
-#include "esp_lcd_panel_io.h"
+#include "board.h"
+#include "board_storage.hpp"
+#include "display.hpp"
+#include "flash_maps.hpp"
 #include "esp_timer.h"
-#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "soc/spi_reg.h"
-#include "soc/spi_struct.h"
-#include "src/draw/sw/lv_draw_sw_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,8 +29,8 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
-#include <initializer_list>
 #include <new>
+#include <string_view>
 
 extern "C" const lv_font_t map_text, map_text_10, map_text_14;
 
@@ -47,20 +40,9 @@ using monitor_ui::View;
 using monitor_ui::style_button;
 using monitor_ui::button_with_label;
 using monitor_ui::View;
-constexpr char sd_root[] = "/sdcard";
+constexpr int width = board::width, height = board::height;
+static_assert(width == meshmon::Viewport::width);
 
-constexpr int width = meshmon::Viewport::width, height = 320, draw_rows = 16;
-constexpr size_t draw_bytes = width * draw_rows * sizeof(uint16_t);
-
-// Freenove FNK0114S TFT_eSPI setup and FNK0103 SD example.
-constexpr auto lcd_host = SPI2_HOST, sd_host = SPI3_HOST;
-constexpr uint32_t lcd_hz = 40'000'000;
-constexpr auto lcd_cs = GPIO_NUM_15, lcd_dc = GPIO_NUM_2, lcd_bl = GPIO_NUM_27;
-constexpr auto touch_cs = GPIO_NUM_33, sd_cs = GPIO_NUM_5;
-
-esp_lcd_panel_io_handle_t lcd;
-SemaphoreHandle_t transfer_done;
-volatile uint32_t lcd_clock_reg;
 meshmon::MapData map;
 StripMap strip_map;
 DetailMaps details;
@@ -140,7 +122,7 @@ uint32_t map_pixels_sent = 0;
 
 struct RenderTiming {
     uint32_t batches = 0;
-    uint32_t lvgl_us = 0, spi_us = 0, geometry_us = 0;
+    uint32_t lvgl_us = 0, spi_us = 0, geometry_us = 0, prepare_us = 0, wait_us = 0;
     uint32_t transfers = 0, bytes = 0, max_block = 0;
 
     void add(const RenderTiming& batch) {
@@ -148,12 +130,15 @@ struct RenderTiming {
         lvgl_us += batch.lvgl_us;
         spi_us += batch.spi_us;
         geometry_us += batch.geometry_us;
+        prepare_us += batch.prepare_us;
+        wait_us += batch.wait_us;
         transfers += batch.transfers;
         bytes += batch.bytes;
         max_block = std::max(max_block, batch.max_block);
     }
 };
 RenderTiming measured;
+uint32_t geometry_us_pending;
 View active_view = View::Map, requested_main = View::Map;
 lv_obj_t* main_root;
 lv_obj_t* attribution;
@@ -163,7 +148,7 @@ lv_obj_t* config_status;
 lv_obj_t* config_diagnostics;
 bool rebuild_config = false;
 std::array<lv_obj_t*, 3> navigation_controls;
-bool sd_ready = false, map_ready = false;
+bool sd_ready = false, state_ready = false, flash_maps_ready = false, map_ready = false;
 bool maintenance_requested = false, server_ready = false, stop_failed = false;
 lv_obj_t* maintenance_panel = nullptr;
 lv_obj_t* maintenance_info = nullptr;
@@ -178,153 +163,6 @@ uint32_t popup_updated_s = 0;
 
 void delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 
-spi_bus_config_t spi_bus(gpio_num_t mosi, gpio_num_t miso, gpio_num_t clock, int max_bytes = 0) {
-    spi_bus_config_t bus{};
-    bus.mosi_io_num = mosi;
-    bus.miso_io_num = miso;
-    bus.sclk_io_num = clock;
-    bus.quadwp_io_num = -1;
-    bus.quadhd_io_num = -1;
-    bus.data4_io_num = -1;
-    bus.data5_io_num = -1;
-    bus.data6_io_num = -1;
-    bus.data7_io_num = -1;
-    bus.max_transfer_sz = max_bytes;
-    return bus;
-}
-
-bool color_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t*, void* context) {
-    // Snapshot HSPI while it still has the LCD configuration, before
-    // the resistive touch device can change the shared bus clock.
-    lcd_clock_reg = SPI2.clock.val;
-    BaseType_t woken = pdFALSE;
-    xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(context), &woken);
-    return woken == pdTRUE;
-}
-
-void command(uint8_t opcode, std::initializer_list<uint8_t> data = {}) {
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(lcd, opcode, data.begin(), data.size()));
-}
-
-void init_display() {
-    gpio_config_t outputs{};
-    outputs.pin_bit_mask = 1ULL << lcd_bl;
-    outputs.mode = GPIO_MODE_OUTPUT;
-    ESP_ERROR_CHECK(gpio_config(&outputs));
-    ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 0));
-    const auto bus = spi_bus(GPIO_NUM_13, GPIO_NUM_12, GPIO_NUM_14, draw_bytes);
-    ESP_ERROR_CHECK(spi_bus_initialize(lcd_host, &bus, SPI_DMA_CH_AUTO));
-    transfer_done = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(transfer_done ? ESP_OK : ESP_ERR_NO_MEM);
-
-    esp_lcd_panel_io_spi_config_t io{};
-    io.cs_gpio_num = lcd_cs;
-    io.dc_gpio_num = lcd_dc;
-    io.pclk_hz = lcd_hz;
-    io.trans_queue_depth = 1;
-    io.on_color_trans_done = color_done;
-    io.user_ctx = transfer_done;
-    io.lcd_cmd_bits = 8;
-    io.lcd_param_bits = 8;
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(lcd_host, &io, &lcd));
-    install_touch(lcd_host, touch_cs);
-    size_t max_transfer = 0;
-    ESP_ERROR_CHECK(spi_bus_get_max_transaction_len(lcd_host, &max_transfer));
-    DIAG_LOG("LCD SPI requested_hz=%" PRIu32 " DMA max_transaction=%zu B", lcd_hz, max_transfer);
-
-    // ST7796 register sequence used by TFT_eSPI 2.5.43 in the Freenove example.
-    // The board setup has no dedicated LCD reset GPIO.
-    delay_ms(120);
-    command(0x01);
-    delay_ms(120);
-    command(0x11);
-    delay_ms(120);
-    command(0xf0, {0xc3});
-    command(0xf0, {0x96});
-    command(0x36, {0x48});
-    command(0x3a, {0x55}); // RGB565
-    command(0xb4, {0x01});
-    command(0xb6, {0x80, 0x02, 0x3b});
-    command(0xe8, {0x40, 0x8a, 0x00, 0x00, 0x29, 0x19, 0xa5, 0x33});
-    command(0xc1, {0x06});
-    command(0xc2, {0xa7});
-    command(0xc5, {0x18});
-    delay_ms(120);
-    command(0xe0, {0xf0, 0x09, 0x0b, 0x06, 0x04, 0x15, 0x2f, 0x54, 0x42, 0x3c, 0x17, 0x14, 0x18, 0x1b});
-    command(0xe1, {0xe0, 0x09, 0x0b, 0x06, 0x04, 0x03, 0x2b, 0x43, 0x42, 0x3b, 0x16, 0x14, 0x17, 0x1b});
-    delay_ms(120);
-    command(0xf0, {0x3c});
-    command(0xf0, {0x69});
-    delay_ms(120);
-    command(0x29);
-    command(0x36, {0x28}); // TFT_eSPI rotation 1 and BGR panel order.
-}
-
-void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels) {
-    const auto hi = [](int coordinate) { return static_cast<uint8_t>(coordinate >> 8); };
-    const auto lo = [](int coordinate) { return static_cast<uint8_t>(coordinate); };
-    const auto commands_start = esp_timer_get_time();
-    command(0x2a, {hi(area->x1), lo(area->x1), hi(area->x2), lo(area->x2)});
-    command(0x2b, {hi(area->y1), lo(area->y1), hi(area->y2), lo(area->y2)});
-    measured.spi_us += esp_timer_get_time() - commands_start;
-    const auto count = lv_area_get_width(area) * lv_area_get_height(area);
-    if (area->y1 < meshmon::Viewport::height) {
-        map_pixels_sent += lv_area_get_width(area) *
-                          (std::min<int32_t>(area->y2, meshmon::Viewport::height - 1) - area->y1 + 1);
-    }
-    lv_draw_sw_rgb565_swap(pixels, count);
-    const auto bytes = static_cast<uint32_t>(count * sizeof(uint16_t));
-    const auto color_start = esp_timer_get_time();
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd, 0x2c, pixels, bytes));
-    ESP_ERROR_CHECK(xSemaphoreTake(transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);
-    measured.spi_us += esp_timer_get_time() - color_start;
-    ++measured.transfers;
-    measured.bytes += bytes;
-    measured.max_block = std::max(measured.max_block, bytes);
-    lv_display_flush_ready(display);
-}
-
-void log_lcd_clock() {
-    uint32_t apb_hz = 0;
-    ESP_ERROR_CHECK(esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_APB, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &apb_hz));
-    const auto reg = lcd_clock_reg;
-    const uint32_t pre = ((reg & SPI_CLKDIV_PRE_M) >> SPI_CLKDIV_PRE_S) + 1;
-    const uint32_t n = ((reg & SPI_CLKCNT_N_M) >> SPI_CLKCNT_N_S) + 1;
-    const uint32_t hz = (reg & SPI_CLK_EQU_SYSCLK) ? apb_hz : apb_hz / (pre * n);
-    DIAG_LOG("LCD SPI actual_hz=%" PRIu32 " at DMA completion", hz);
-}
-
-void init_lvgl() {
-    lv_init();
-    lv_tick_set_cb([]() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); });
-    auto* display = lv_display_create(width, height);
-    auto* buffer = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, draw_bytes,
-                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    ESP_ERROR_CHECK(display && buffer ? ESP_OK : ESP_ERR_NO_MEM);
-    lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
-    lv_display_set_buffers(display, buffer, nullptr, draw_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
-    lv_display_set_flush_cb(display, flush);
-    DIAG_LOG("LVGL RGB565 draw buffer: %zu B (%d rows)", draw_bytes, draw_rows);
-}
-
-esp_err_t mount_sd() {
-    const auto bus = spi_bus(GPIO_NUM_23, GPIO_NUM_19, GPIO_NUM_18);
-    const auto result = spi_bus_initialize(sd_host, &bus, SPI_DMA_CH_AUTO);
-    if (result != ESP_OK) return result;
-    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot = sd_host;
-    host.max_freq_khz = 4'000;
-    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
-    slot.host_id = sd_host;
-    slot.gpio_cs = sd_cs;
-    esp_vfs_fat_sdmmc_mount_config_t config{};
-    config.max_files = 2;  // A package manifest and one validated sheet.
-    sdmmc_card_t* card = nullptr;
-    const auto mounted = esp_vfs_fat_sdspi_mount(sd_root, &host, &slot, &config, &card);
-    if (mounted != ESP_OK) spi_bus_free(sd_host);
-    return mounted;
-}
-
 void project_map();
 const char* map_credit();
 
@@ -335,13 +173,14 @@ bool load_map() {
     }
     // Let an active settlement package update the overview even on cards
     // that still have a legacy regional map at the root.
-    const char* paths[]{packaged, sd_maintenance::maps_regional_map, sd_maintenance::regional_map, packaged};
+    const char* paths[]{flash_maps_ready ? flash_maps::regional : "", packaged,
+                        sd_maintenance::maps_regional_map, sd_maintenance::regional_map, packaged};
     bool tried_packaged_urban = false;
     for (size_t i = 0; i < std::size(paths); ++i) {
         const auto* path = paths[i];
-        if (!*path || (i == 3 && tried_packaged_urban)) continue;
+        if (!*path || (i == 4 && tried_packaged_urban)) continue;
         try {
-            sd_maintenance::recover_map(path);
+            if (i != 0) sd_maintenance::recover_map(path);
             std::ifstream file(path, std::ios::binary);
             if (!file) continue;
             meshmon::MapData::Size size{};
@@ -349,7 +188,7 @@ bool load_map() {
                 ESP_LOGW(tag, "Invalid regional map: %s", path);
                 continue;
             }
-            if (i == 0) {
+            if (i == 1) {
                 if (!size.urban_offset) continue;
                 tried_packaged_urban = true;
             }
@@ -544,10 +383,11 @@ void update_startup_status(live::Status current, int64_t now) {
 
 void log_render_timing(const char* type, const RenderTiming& timing, int64_t wall_ms) {
     ESP_LOGI(tag, "%s wall_ms=%" PRId64 " batches=%" PRIu32 " lvgl_us=%" PRIu32
-             " geometry_us=%" PRIu32 " spi_us=%" PRIu32 " flushes=%" PRIu32
+             " geometry_us=%" PRIu32 " lcd_us=%" PRIu32 " wait_us=%" PRIu32
+             " pixel_prepare_us=%" PRIu32 " flushes=%" PRIu32
              " bytes=%" PRIu32 " max_block=%" PRIu32,
              type, wall_ms, timing.batches, timing.lvgl_us, timing.geometry_us, timing.spi_us,
-             timing.transfers, timing.bytes, timing.max_block);
+             timing.wait_us, timing.prepare_us, timing.transfers, timing.bytes, timing.max_block);
 }
 
 void render_traffic(int64_t now, live::Status status) {
@@ -565,10 +405,21 @@ void render_traffic(int64_t now, live::Status status) {
     const bool navigating = traffic_view.navigating();
     if (traffic_view.advance(now)) {
         measured = {};
+        measured.geometry_us = geometry_us_pending;
+        geometry_us_pending = 0;
+        display::reset_timing();
         const auto start = esp_timer_get_time();
         lv_refr_now(nullptr);
+        const auto lcd = display::finish_timing();
         const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
-        measured.lvgl_us = elapsed - measured.spi_us;
+        measured.lvgl_us = elapsed - std::min(elapsed, lcd.wait_us + lcd.prepare_us);
+        measured.spi_us = lcd.spi_us;
+        measured.wait_us = lcd.wait_us;
+        measured.prepare_us = lcd.prepare_us;
+        measured.transfers = lcd.transfers;
+        measured.bytes = lcd.bytes;
+        measured.max_block = lcd.max_block;
+        map_pixels_sent += lcd.pixels;
         if (!detailed) {
             map_pixels_sent = 0;
         } else if (navigating) {
@@ -652,9 +503,11 @@ void project_map() {
     }
     const auto& current = detail ? *detail : map;
     const size_t existing = urban_map.runs().capacity() * sizeof(meshmon::UrbanMap::Run);
-    const size_t free = heap_caps_get_free_size(internal) + existing;
-    const size_t largest = heap_caps_get_largest_free_block(internal);
-    constexpr size_t reserve = 16 * 1024, budget = 6 * 1024;
+    const auto caps = map_heap();
+    const size_t free = heap_caps_get_free_size(caps) + existing;
+    const size_t largest = heap_caps_get_largest_free_block(caps);
+    constexpr size_t reserve = 16 * 1024;
+    const size_t budget = has_psram() ? 48 * 1024 : 6 * 1024;
     const auto available = std::min({budget, free > reserve ? free - reserve : 0,
                                      std::max(existing, largest > 512 ? largest - 512 : 0)});
     const bool formerly_reduced = urban_map.reduced();
@@ -803,7 +656,7 @@ void show(const char* map_status, bool first = true) {
         (details.data() ? details.raster() : strip_map).draw(layer, dark ? meshmon::dark_base_map : meshmon::light_base_map,
                                                             urban_map, report_settlements ? &settlements_drawn : nullptr);
         settlements_painted = true;
-        measured.geometry_us += esp_timer_get_time() - geometry_start;
+        geometry_us_pending += esp_timer_get_time() - geometry_start;
         traffic_view.draw_links(layer, dark);
         for_visible_marker([&](const Marker& marker) {
             meshmon::draw_map_node(layer, marker.point(), marker.role, dark ? meshmon::dark_nodes : meshmon::light_nodes);
@@ -831,9 +684,9 @@ void show(const char* map_status, bool first = true) {
         lv_obj_set_style_pad_left(startup_status, 8, 0);
         lv_label_set_text_static(startup_status, "LPI   Startar WiFi");
         lv_refr_now(nullptr);
-        ESP_ERROR_CHECK(gpio_set_level(lcd_bl, 1));
+        display::illuminate();
         memory("first frame");
-        log_lcd_clock();
+        display::log_clock();
     }
     map_pixels_sent = 0;
 }
@@ -871,7 +724,7 @@ void switch_main_view() {
     create_main_root();
     if (active_view == View::Map) {
         if (map_ready) project_map();
-        show(map_ready ? map_credit() : "Could not read lpi.lpm", false);
+        show(map_ready ? map_credit() : "Kartpaket saknas eller kan inte läsas", false);
         refresh_markers(true);
         if (map_ready) traffic_view.navigate(view, false); // LVGL invalidates the newly created view.
     } else {
@@ -1061,7 +914,8 @@ void update_configuration(live::Status status) {
     char text[144];
     std::snprintf(text, sizeof text, "LPI   %s   %s%s\n%s   %s   %s", status.wifi, status.mqtt,
                   live::tls_ready() ? "" : "   Tid ej synkad",
-                  sd_ready ? "SD OK" : "SD saknas", map_ready ? "Karta OK" : "Kartfel",
+                  sd_ready ? "SD OK" : (board::flash_storage && state_ready ? "Flash OK" : "Lagring saknas"),
+                  map_ready ? "Karta OK" : "Kartfel",
                   !registry.size() ? "Nodregister tomt" : "Nodregister OK");
     set_label(config_status, text);
     set_label(config_diagnostics, diagnostics::enabled() ? "Diagnostik: På" : "Diagnostik: Av");
@@ -1122,9 +976,9 @@ void close_maintenance() {
     if (stop_failed) return;
     server_ready = false;
     if (changed || !map_ready) {
-        details.read_manifest();
         urban_map.release();
         if (load_map()) {
+            details.read_manifest(std::string_view(regional_map_path) == flash_maps::regional);
             map_ready = true;
         } else {
             ESP_LOGW(tag, "SD reload failed; keeping the regional fallback");
@@ -1146,7 +1000,7 @@ void close_maintenance() {
 
 void refresh_nodes_if_due() {
     static int64_t next_try = 0;
-    if (!sd_ready || maintenance_panel || !live::tls_ready() || esp_timer_get_time() < next_try) return;
+    if (!state_ready || maintenance_panel || !live::tls_ready() || esp_timer_get_time() < next_try) return;
     summary.interrupt();
     live::pause_mqtt(true);
     drain_live();
@@ -1191,7 +1045,7 @@ void refresh_nodes_if_due() {
             project_map();
             traffic_view.navigate(view);
         }
-        update_map_display(map_ready ? map_credit() : "Could not read lpi.lpm");
+        update_map_display(map_ready ? map_credit() : "Kartpaket saknas eller kan inte läsas");
     }
     live::pause_mqtt(false);
     next_try = esp_timer_get_time() + (updated ? 6LL * 60 : 15LL) * 60 * 1'000'000;
@@ -1216,30 +1070,31 @@ extern "C" void app_main() {
     tzset();
     view_settings::load();
     view = requested_view = view_settings::home();
-    ESP_LOGI(tag, "MeshCore Live Monitor v0.6.2 (%s)", diagnostics::enabled() ? "diagnostics" : "normal");
+    ESP_LOGI(tag, "MeshCore Live Monitor v0.6.2 (%s, %s)", board::model,
+             diagnostics::enabled() ? "diagnostics" : "normal");
     memory("boot");
-    init_display();
-    memory("display");
-    init_lvgl();
+    display::init();
     memory("LVGL");
 
-    const auto sd = mount_sd();
+    const auto sd = board_storage::mount_sd();
     sd_ready = sd == ESP_OK;
-    init_touch(sd_ready, lcd_bl);
+    init_touch(sd_ready);
     sample_main_stack("display, SD and touch init");
     memory("touch");
-    history::start(sd_ready);
     create_main_root();
-    if (sd != ESP_OK) {
+    state_ready = board::flash_storage ? board_storage::mount_state() : sd_ready;
+    flash_maps_ready = board::flash_storage && flash_maps::mount();
+    history::start(sd_ready, !sd_ready && board::flash_storage && board_storage::mount_history());
+    if (!board::flash_storage && sd != ESP_OK) {
         ESP_LOGE(tag, "SD mount failed: %s", esp_err_to_name(sd));
         memory("SD failed");
         show("SD mount failed");
     } else {
-        memory("SD mounted");
+        memory("storage initialized");
         const bool nodes_ready = node_refresh::load_cache(registry);
         memory(nodes_ready ? "node registry imported" : "node registry failed");
         map_ready = load_map();
-        details.read_manifest();
+        details.read_manifest(std::string_view(regional_map_path) == flash_maps::regional);
         if (map_ready) project_map();
         memory(map_ready ? "LPM2 loaded" : "LPM2 failed");
         sample_main_stack("map and node cache");
@@ -1248,7 +1103,7 @@ extern "C" void app_main() {
         } else {
             ESP_LOGW(tag, "Could not import %s", node_refresh::cache);
         }
-        show(map_ready ? map_credit() : "Could not read lpi.lpm");
+        show(map_ready ? map_credit() : "Kartpaket saknas eller kan inte läsas");
         if (map_ready && nodes_ready) memory("nodes rendered");
     }
     sample_main_stack("first frame");
@@ -1263,14 +1118,14 @@ extern "C" void app_main() {
             if (maintenance_panel) close_maintenance();
             else open_maintenance();
         }
-        if (sd_ready && !maintenance_panel) {
+        if (state_ready && !maintenance_panel) {
             node_refresh::maintain(registry, esp_timer_get_time() - last_mqtt_ingest_us >= 1'000'000);
         }
         refresh_nodes_if_due();
         const auto status = live::poll();
         const auto utc = std::time(nullptr);
         summary.sample(utc >= 1577836800 && utc <= UINT32_MAX ? utc : 0,
-                       live::mqtt_online() && sd_ready,
+                       live::mqtt_online() && history::available(),
                        status.queue_full + status.oversized + status.malformed + status.interrupted +
                            history::failures() + static_cast<uint32_t>(traffic.stats().rejected));
         if (maintenance_panel) {

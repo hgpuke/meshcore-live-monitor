@@ -26,6 +26,6 @@ dependencies:
 direct_dependencies:
 - espressif/libsodium
 - espressif/mqtt
-manifest_hash: c0d8ae33ee9e57df6e331938e64e74b6f25f7a430bfbe65db7bf859543516727
+manifest_hash: d6ed988e6b803be787d21d582b38d23f512df816191a630c522f0d433ed70647
 target: esp32
 version: 3.0.0

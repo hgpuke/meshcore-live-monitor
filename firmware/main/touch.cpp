@@ -1,7 +1,9 @@
 #include "touch.hpp"
 #include "memory.hpp"
+#include "board.h"
 #include "core/map.hpp"
 
+#include "driver/gpio.h"
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -13,8 +15,8 @@
 #include <cstdio>
 
 namespace {
-constexpr char calibration_path[] = "/sdcard/touch.cal";
-constexpr int screen_width = meshmon::Viewport::width, screen_height = 320;
+constexpr auto calibration_path = board::touch_calibration;
+constexpr int screen_width = board::width, screen_height = board::height;
 constexpr int inset = 28;
 constexpr int poll_ms = 20;
 constexpr int press_z = 350, hold_z = 180, max_spread = 120;
@@ -340,7 +342,7 @@ void read_touch(lv_indev_t*, lv_indev_data_t* data) {
 
 void install_touch(spi_host_device_t host, gpio_num_t cs) {
     spi_device_interface_config_t config{};
-    config.clock_speed_hz = 2'500'000;
+    config.clock_speed_hz = board::touch_hz;
     config.spics_io_num = cs;
     config.queue_size = 1;
     const auto result = spi_bus_add_device(host, &config, &touch);
@@ -351,9 +353,9 @@ void install_touch(spi_host_device_t host, gpio_num_t cs) {
     DIAG_LOG("Touch CS=%d SPI=2500000", cs);
 }
 
-void init_touch(bool sd_ready, gpio_num_t backlight) {
+void init_touch(bool sd_ready) {
     if (!touch) return;
-    if (sd_ready && !read_calibration()) calibrate(backlight);
+    if (sd_ready && !read_calibration()) calibrate(static_cast<gpio_num_t>(board::lcd_bl));
     auto* input = lv_indev_create();
     if (!input || xTaskCreate(poll_touch, "touch", 2560, nullptr, 2, nullptr) != pdPASS) {
         ESP_LOGW(tag, "Touch input allocation failed");

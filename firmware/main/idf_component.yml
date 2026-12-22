@@ -1,3 +1,15 @@
 dependencies:
   espressif/mqtt: "1.1.0"
   espressif/libsodium: "1.0.22~1"
+  espressif/esp_lcd_st77922:
+    version: "2.1.1"
+    rules:
+      - if: "target == esp32s3"
+  espressif/esp_lcd_st7796:
+    version: "1.5.0"
+    rules:
+      - if: "target == esp32s3"
+  joltwallet/littlefs:
+    version: "1.23.4"
+    rules:
+      - if: "target == esp32s3"

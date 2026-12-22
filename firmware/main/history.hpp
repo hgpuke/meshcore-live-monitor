@@ -20,7 +20,7 @@ struct ChatRow {
     meshmon::PublicChat message;
 };
 
-void start(bool sd_ready);
+void start(bool sd_ready, bool flash_ready);
 bool available();
 uint32_t failures();
 void flush_due(int64_t now_ms, bool force = false);
@@ -39,6 +39,6 @@ void read_chat_page(uint32_t newest, size_t count, ChatVisitor visit, void* cont
 void scan_packets(uint32_t& cursor, bool older, int type, bool events_only,
                   uint32_t* matches, size_t capacity, size_t& found);
 using EventVisitor = bool (*)(uint32_t utc, void* context);
-// False means at least one requested SD record could not be read or verified.
+// False means at least one requested history record could not be read or verified.
 bool scan_events(uint32_t& cursor, bool older, uint32_t from, uint32_t end, EventVisitor visit, void* context);
 }
