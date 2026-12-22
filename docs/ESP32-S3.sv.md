@@ -106,14 +106,14 @@ För en enhet som redan har den här partitionstabellen, använd `app-flash` i s
 
 ### WiFi utan microSD
 
-Kör följande från en terminal i ESP-IDF-miljön. Verktyget frågar efter nätverksnamn och lösenord, döljer lösenordsinmatningen och skapar en tillfällig privat NVS-avbild som raderas när verktyget avslutas. Firmware läser uppgifterna från `wifi_cfg`. Nätverksuppgifterna ingår inte i appen, kartpaketet eller förstagångsavbilden. Profilen använder vanlig, okrypterad NVS för denna partition. Kör kommandot igen för att byta nätverk.
+Kör följande från en terminal i ESP-IDF-miljön eller med Pythonpaketen `esptool` och `esp-idf-nvs-partition-gen` installerade. Verktyget frågar efter nätverksnamn och lösenord, döljer lösenordsinmatningen och skapar en tillfällig privat NVS-avbild som raderas när verktyget avslutas. Firmware läser uppgifterna från `wifi_cfg`. Nätverksuppgifterna ingår inte i appen, kartpaketet eller förstagångsavbilden. Profilen använder vanlig, okrypterad NVS för denna partition. Kör kommandot igen för att byta nätverk.
 
 ```sh
 python tools/flash_s3.py --build "$build" wifi --port "$port"
 idf.py -C firmware -B "$build" -DMESHMON_BOARD="$board" -p "$port" monitor
 ```
 
-Flash-WiFi prioriteras om både en giltig `wifi_cfg` och SD-filen `wifi.txt` finns. Enheten använder 2,4 GHz WiFi. Tidsynk krävs innan TLS-anslutningar kan upprättas.
+För ett färdigt FNK0104N-paket finns även [testinstallationen steg för steg](releases/fnk0104n-alpha1-install.sv.md). Flash-WiFi prioriteras om både en giltig `wifi_cfg` och SD-filen `wifi.txt` finns. Enheten använder 2,4 GHz WiFi. Tidsynk krävs innan TLS-anslutningar kan upprättas.
 
 ## Grafik och utveckling
 

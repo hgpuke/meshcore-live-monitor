@@ -3,8 +3,9 @@
 
 import argparse
 import csv
-from getpass import getpass
+from getpass import GetPassWarning, getpass
 from hashlib import md5, sha256
+from importlib.util import find_spec
 import json
 from os import environ
 from pathlib import Path
@@ -13,6 +14,7 @@ from struct import Struct, pack_into
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from warnings import catch_warnings, simplefilter
 from zlib import crc32
 
 from build_release import checked_library, load_map_library
@@ -141,12 +143,22 @@ def merge(build, config, layout, image, output, esptool):
             raise ValueError('Output would replace an input image')
         previous = end
     rows = [field for start, path in segments for field in (hex(start), str(path.resolve()))]
-    subprocess.run([esptool, '--chip', 'esp32s3', 'merge-bin', '--format', 'raw', '-o', str(output),
+    subprocess.run([*esptool, '--chip', 'esp32s3', 'merge-bin', '--format', 'raw', '-o', str(output),
                     *config['write_flash_args'], *rows], check=True)
     data = output.read_bytes()
     if any(data[start:start + path.stat().st_size] != path.read_bytes() for start, path in segments):
         raise ValueError('Merged file does not match the input segments')
     print(f'{output} at 0x0  {len(data)} B  SHA-256 {sha256(data).hexdigest()}')
+
+
+def nvs_generator():
+    if find_spec('esp_idf_nvs_partition_gen') is not None:
+        return [sys.executable, '-m', 'esp_idf_nvs_partition_gen']
+    if environ.get('IDF_PATH'):
+        script = Path(environ['IDF_PATH']) / 'components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py'
+        if script.is_file():
+            return [sys.executable, str(script)]
+    raise ValueError('Install esp-idf-nvs-partition-gen in the current Python environment')
 
 
 def generate_wifi(directory, generator, size, ssid, password):
@@ -165,18 +177,20 @@ def generate_wifi(directory, generator, size, ssid, password):
             ('ssid', 'data', 'hex2bin', ssid.hex()),
             ('password', 'data', 'hex2bin', (password or b'\0').hex()),
         ])
-    subprocess.run([sys.executable, str(generator), 'generate', str(source), str(image), hex(size)], check=True)
+    subprocess.run([*generator, 'generate', str(source), str(image), hex(size), '--version', '2'], check=True)
+    if image.stat().st_size != size:
+        raise ValueError('NVS generator produced an unexpected image size')
     return image
 
 
 def write(esptool, port, image, offset):
-    subprocess.run([esptool, '--chip', 'esp32s3', '--port', port, 'write-flash', hex(offset), str(image)], check=True)
+    subprocess.run([*esptool, '--chip', 'esp32s3', '--port', port, 'write-flash', hex(offset), str(image)], check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True, help='ESP-IDF profile build directory')
-    parser.add_argument('--esptool', default='esptool', help='esptool version 5 or later')
+    parser.add_argument('--esptool', help='esptool executable (defaults to the current Python module)')
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('pack', help='create a verified map image')
     create.add_argument('library', type=Path)
@@ -192,6 +206,7 @@ def main():
     wifi = commands.add_parser('wifi', help='prompt for credentials and write only the dedicated Wi-Fi partition')
     wifi.add_argument('--port', required=True)
     args = parser.parse_args()
+    esptool = [args.esptool] if args.esptool else [sys.executable, '-m', 'esptool']
 
     try:
         config, layout = build_layout(args.build)
@@ -199,13 +214,15 @@ def main():
         if args.command == 'wifi':
             if not sys.stdin.isatty():
                 raise ValueError('Wi-Fi provisioning requires an interactive terminal')
-            if not environ.get('IDF_PATH'):
-                raise ValueError('Activate ESP-IDF before provisioning Wi-Fi')
-            generator = Path(environ['IDF_PATH']) / 'components/nvs_flash/nvs_partition_generator/nvs_partition_gen.py'
+            generator = nvs_generator()
             wifi_offset, size = layout['wifi_cfg'][2:4]
+            ssid = input('Wi-Fi SSID: ')
+            with catch_warnings():
+                simplefilter('error', GetPassWarning)
+                password = getpass('Wi-Fi password: ')
             with TemporaryDirectory(prefix='meshmon-wifi-') as temp:
-                private = generate_wifi(Path(temp), generator, size, input('Wi-Fi SSID: '), getpass('Wi-Fi password: '))
-                write(args.esptool, args.port, private, wifi_offset)
+                private = generate_wifi(Path(temp), generator, size, ssid, password)
+                write(esptool, args.port, private, wifi_offset)
             return
         if args.command == 'pack':
             data = pack_library(args.library, args.version, capacity)
@@ -217,10 +234,12 @@ def main():
             with args.image.open('xb') as file:
                 file.write(data)
         elif args.command == 'flash-maps':
-            write(args.esptool, args.port, args.image, offset)
+            write(esptool, args.port, args.image, offset)
         elif args.command == 'merge':
-            merge(args.build, config, layout, args.image, args.output, args.esptool)
-    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+            merge(args.build, config, layout, args.image, args.output, esptool)
+    except GetPassWarning:
+        parser.exit(1, 'The terminal cannot hide the Wi-Fi password. Open an interactive terminal and try again.\n')
+    except (OSError, EOFError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'{error}\n')
 
 
