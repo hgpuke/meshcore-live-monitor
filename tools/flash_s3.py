@@ -15,7 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zlib import crc32
 
-from build_release import checked_library
+from build_release import checked_library, load_map_library
 
 
 HEADER = Struct('<8sIIII32s8x')
@@ -112,9 +112,7 @@ def verify(data, capacity):
 def pack_library(directory, release, capacity):
     if not valid_release(release):
         raise ValueError('Use a map version of 1–31 ASCII letters, digits, dots, underscores or dashes')
-    files = checked_library(lambda name: (directory / name).read_bytes())
-    if {name for name in files if name.endswith('.lpm')} != {p.name for p in directory.glob('*.lpm')}:
-        raise ValueError('Map manifest and directory contain different LPM2 files')
+    files = load_map_library(directory)
     offset = HEADER.size + len(files) * ENTRY.size
     size = offset + sum(map(len, files.values()))
     if size > capacity:

@@ -8,13 +8,16 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-from struct import iter_unpack
+from struct import Struct, iter_unpack
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from zlib import crc32
 
 
 ROOT = Path(__file__).resolve().parents[1]
+LPM2_HEADER = Struct("<4sII8H")
+URB1_HEADER = Struct("<4sH")
+URB1_AREA = Struct("<8H")
 FLASH_OPTIONS = {
     "--flash-mode": "dio", "--flash-freq": "40m", "--flash-size": "4MB",
 }
@@ -96,6 +99,34 @@ def add_checked_map(files, read, name, size, crc):
     files[name] = data
 
 
+
+def require_regional_urb1(data):
+    # The extension starts after the base geometry and the variable-length
+    # place names. An occurrence of URB1 elsewhere in the file is insufficient.
+    _, _, _, _, _, green, wet, borders, rail, road, labels = LPM2_HEADER.unpack_from(data)
+    offset = LPM2_HEADER.size + 12 * (green + wet + borders) + 8 * (rail + road)
+    for _ in range(labels):
+        if offset + 6 > len(data):
+            raise ValueError("Regional LPM2 place data is truncated")
+        length = data[offset + 5]
+        if not 1 <= length <= 63:
+            raise ValueError("Invalid regional LPM2 place name length")
+        offset += 6 + length
+    if offset + URB1_HEADER.size > len(data):
+        raise ValueError("Regional map has no complete URB1 settlement layer")
+    magic, count = URB1_HEADER.unpack_from(data, offset)
+    if magic != b"URB1" or not 1 <= count <= 100:
+        raise ValueError("Invalid regional URB1 settlement header")
+    offset += URB1_HEADER.size
+    for _ in range(count):
+        if offset + URB1_AREA.size > len(data):
+            raise ValueError("Regional URB1 settlement records are truncated")
+        _, _, _, _, _, _, _, triangles = URB1_AREA.unpack_from(data, offset)
+        offset += URB1_AREA.size + 12 * triangles
+    if offset != len(data):
+        raise ValueError("Regional URB1 settlement size does not match the data")
+
+
 def checked_library(read):
     manifest = read("library.txt")
     header, *rows, trailing = manifest.decode("ascii").split("\n")
@@ -107,6 +138,7 @@ def checked_library(read):
     maps = {"library.txt": manifest}
     add_checked_map(maps, read, "MAP-LICENSE.txt", license_size, license_crc)
     add_checked_map(maps, read, "lpi.lpm", region_size, region_crc)
+    require_regional_urb1(maps["lpi.lpm"])
     for row in rows:
         name, *bounds_and_scales, size, crc = row.split(" ")
         if (len(row) >= 159 or len(bounds_and_scales) != 6 or not all(field.isdecimal() for field in bounds_and_scales) or
@@ -121,14 +153,16 @@ def checked_library(read):
     return maps
 
 
-def map_files(directory):
+def load_map_library(directory):
     maps = checked_library(lambda name: (directory / name).read_bytes())
     if {name for name in maps if name.endswith(".lpm")} != {p.name for p in directory.glob("*.lpm")}:
         raise ValueError("Map manifest and directory contain different LPM2 files")
-    regional = maps["lpi.lpm"]
-    if b"URB1" not in regional:
-        raise ValueError("Regional map has no URB1 settlement layer")
-    region_checksum = crc32(regional)
+    return maps
+
+
+def map_files(directory):
+    maps = load_map_library(directory)
+    region_checksum = crc32(maps["lpi.lpm"])
     count = len(maps) - 3
     print(f"Verified {count} detail sheets and regional URB1 map CRC {region_checksum:08x}.")
     return {f"maps/a/{name}": data for name, data in maps.items()}, int(count), region_checksum

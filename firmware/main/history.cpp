@@ -1,4 +1,5 @@
 #include "history.hpp"
+#include "history_log.hpp"
 #include "board.h"
 #include "memory.hpp"
 
@@ -6,12 +7,9 @@
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include <algorithm>
-#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
-#include <sys/stat.h>
 #include <sys/time.h>
-#include <type_traits>
 
 namespace history {
 namespace {
@@ -22,127 +20,22 @@ int64_t last_flush;
 std::array<PacketHash, 64> seen_chat;
 size_t seen_count, seen_cursor;
 
-void storage_error() {
-    if (++failed == 1) ESP_LOGW(tag, "History write failed");
-}
-
-template<class Row, size_t MaxBatch>
-class Log {
-    static_assert(std::is_trivially_copyable_v<Row>);
-public:
-    void start(const char* active, const char* old, size_t limit, size_t batch) {
-        active_path_ = active;
-        old_path_ = old;
-        limit_ = limit;
-        batch_ = batch;
-        active_count_ = count(active_path_);
-        old_count_ = count(old_path_);
-        base_ = 1 + old_count_;
+struct HistoryPlatform {
+    static uint32_t crc32(uint32_t initial, const uint8_t* bytes, size_t size) {
+        return esp_rom_crc32_le(initial, bytes, size);
     }
-    uint32_t begin() const { return base_ - old_count_; }
-    uint32_t end() const { return base_ + active_count_ + queued_; }
-    bool rotated() const { return base_ > 1; }
-    bool pending() const { return queued_ != 0; }
-    bool batch_ready() const { return queued_ && (queued_ == batch_ || active_count_ + queued_ >= limit_); }
-    bool push(const Row& row) {
-        if (!mounted) return false;
-        if (queued_ == batch_) { storage_error(); return false; }
-        auto& queued = queue_[queued_++];
-        queued = row;
-        queued.crc = checksum(queued);
-        return true;
+    static int64_t now() { return esp_timer_get_time(); }
+    static void storage_error() {
+        if (++failed == 1) ESP_LOGW(tag, "History write failed");
     }
-    void flush(void (*on_saved)(const Row&) = nullptr) {
-        while (queued_) {
-            if (active_count_ == limit_ && !rotate()) { storage_error(); return; }
-            const auto count = std::min<size_t>(queued_, limit_ - active_count_);
-            FILE* file = std::fopen(active_path_, "r+b");
-            if (!file && errno == ENOENT) file = std::fopen(active_path_, "w+b");
-            if (!file) { storage_error(); return; }
-            const auto wrote = std::fseek(file, active_count_ * sizeof(Row), SEEK_SET) == 0
-                             ? std::fwrite(queue_.data(), sizeof(Row), count, file) : 0;
-            const bool synced = std::fclose(file) == 0;
-            if (!synced || wrote != count) { storage_error(); return; }
-            if (on_saved) {
-                for (size_t i = 0; i < count; ++i) on_saved(queue_[i]);
-            }
-            active_count_ += count;
-            queued_ -= count;
-            std::move(queue_.begin() + count, queue_.begin() + count + queued_, queue_.begin());
-        }
-    }
-    bool get(uint32_t sequence, Row& row) const {
-        bool found = false;
-        scan(sequence, false, 1, [&](uint32_t, const Row& value) { row = value; found = true; return false; });
-        return found;
-    }
-    template<class Visitor>
-    bool scan(uint32_t& seq, bool older, size_t steps, Visitor visit, int64_t deadline = INT64_MAX,
-              uint32_t floor = 0, uint32_t ceiling = UINT32_MAX) const {
-        FILE* file = nullptr;
-        const char* opened = nullptr;
-        Row value;
-        bool ok = true;
-        floor = std::max(floor, begin());
-        ceiling = std::min(ceiling, end());
-        while (steps-- && seq >= floor && seq < ceiling && esp_timer_get_time() < deadline) {
-            const auto position = seq;
-            if (older) --seq;
-            else ++seq;
-            const auto pending_base = base_ + active_count_;
-            if (position >= pending_base) {
-                if (!visit(position, queue_[position - pending_base])) break;
-                continue;
-            }
-            const bool old = position < base_;
-            const char* path = old ? old_path_ : active_path_;
-            if (opened != path) {
-                if (file) std::fclose(file);
-                file = std::fopen(path, "rb");
-                opened = path;
-            }
-            const auto index = position - (old ? begin() : base_);
-            if (!file || std::fseek(file, index * sizeof(Row), SEEK_SET) != 0 ||
-                std::fread(&value, sizeof value, 1, file) != 1 || checksum(value) != value.crc) {
-                ok = false;
-            } else if (!visit(position, value)) break;
-        }
-        if (file) std::fclose(file);
-        return ok;
-    }
-private:
-    static uint32_t checksum(const Row& row) {
-        return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(&row) + sizeof row.crc, sizeof row - sizeof row.crc);
-    }
-    uint32_t count(const char* path) const {
-        struct stat info{};
-        if (stat(path, &info) != 0 || info.st_size < 0) return 0;
-        return std::min<size_t>(info.st_size / sizeof(Row), limit_);
-    }
-    bool rotate() {
-        if (!use_flash) {
-            if (std::remove(old_path_) != 0 && errno != ENOENT) return false;
-            old_count_ = 0;
-        }
-        if (std::rename(active_path_, old_path_) != 0) return false;
-        old_count_ = active_count_;
-        base_ += active_count_;
-        active_count_ = 0;
-        return true;
-    }
-    const char* active_path_ = nullptr;
-    const char* old_path_ = nullptr;
-    size_t limit_ = 0, batch_ = MaxBatch;
-    std::array<Row, MaxBatch> queue_{};
-    uint32_t base_ = 1, active_count_ = 0, old_count_ = 0, queued_ = 0;
 };
 
 constexpr size_t flash_packets = 768, flash_chats = 192;
 constexpr size_t packet_batch = 32, chat_batch = 8;
 static_assert((flash_packets * sizeof(PacketRow) + flash_chats * sizeof(ChatRow)) * 2 < 768 * 1024,
               "Leave at least 256 KiB free in the flash history filesystem");
-Log<PacketRow, board::flash_storage ? packet_batch : 4> packets;
-Log<ChatRow, board::flash_storage ? chat_batch : 2> chats;
+Log<PacketRow, board::flash_storage ? packet_batch : 4, HistoryPlatform> packets;
+Log<ChatRow, board::flash_storage ? chat_batch : 2, HistoryPlatform> chats;
 
 void remember(PacketHash hash) {
     seen_chat[seen_cursor] = hash;
@@ -157,11 +50,11 @@ void start(bool sd_ready, bool flash_ready) {
     boot = esp_random();
     if (!mounted) return;
     if (use_flash) {
-        packets.start("/history/pk6.bin", "/history/pk6.old", flash_packets, packet_batch);
-        chats.start("/history/chat6.bin", "/history/chat6.old", flash_chats, chat_batch);
+        packets.start("/history/pk6.bin", "/history/pk6.old", flash_packets, packet_batch, true);
+        chats.start("/history/chat6.bin", "/history/chat6.old", flash_chats, chat_batch, true);
     } else {
-        packets.start("/sdcard/pk6.bin", "/sdcard/pk6.old", 16384, 4);
-        chats.start("/sdcard/chat6.bin", "/sdcard/chat6.old", 1024, 2);
+        packets.start("/sdcard/pk6.bin", "/sdcard/pk6.old", 16384, 4, false);
+        chats.start("/sdcard/chat6.bin", "/sdcard/chat6.old", 1024, 2, false);
     }
     // Read the most recent committed hashes in order, preserving dedup on reboot.
     const auto start = chats.end() - std::min<uint32_t>(seen_chat.size(), chats.end() - chats.begin());
