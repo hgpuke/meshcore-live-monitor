@@ -1,4 +1,5 @@
 #include "history.hpp"
+#include "board.h"
 #include "memory.hpp"
 
 #include "esp_random.h"
@@ -14,23 +15,26 @@
 
 namespace history {
 namespace {
-constexpr int64_t flush_interval = 5000;
+constexpr int64_t sd_interval = 5000, flash_interval = 15'000;
 uint32_t boot, failed;
-bool mounted;
+bool mounted, use_flash;
 int64_t last_flush;
 std::array<PacketHash, 64> seen_chat;
 size_t seen_count, seen_cursor;
 
 void storage_error() {
-    if (++failed == 1) ESP_LOGW(tag, "SD history write failed");
+    if (++failed == 1) ESP_LOGW(tag, "History write failed");
 }
 
-template<class Row, size_t Limit, size_t Batch>
+template<class Row, size_t MaxBatch>
 class Log {
     static_assert(std::is_trivially_copyable_v<Row>);
 public:
-    Log(const char* active, const char* old) : active_path_(active), old_path_(old) {}
-    void start() {
+    void start(const char* active, const char* old, size_t limit, size_t batch) {
+        active_path_ = active;
+        old_path_ = old;
+        limit_ = limit;
+        batch_ = batch;
         active_count_ = count(active_path_);
         old_count_ = count(old_path_);
         base_ = 1 + old_count_;
@@ -39,10 +43,10 @@ public:
     uint32_t end() const { return base_ + active_count_ + queued_; }
     bool rotated() const { return base_ > 1; }
     bool pending() const { return queued_ != 0; }
-    bool batch_ready() const { return queued_ && (queued_ == Batch || active_count_ + queued_ >= Limit); }
+    bool batch_ready() const { return queued_ && (queued_ == batch_ || active_count_ + queued_ >= limit_); }
     bool push(const Row& row) {
         if (!mounted) return false;
-        if (queued_ == Batch) { storage_error(); return false; }
+        if (queued_ == batch_) { storage_error(); return false; }
         auto& queued = queue_[queued_++];
         queued = row;
         queued.crc = checksum(queued);
@@ -50,8 +54,8 @@ public:
     }
     void flush(void (*on_saved)(const Row&) = nullptr) {
         while (queued_) {
-            if (active_count_ == Limit && !rotate()) { storage_error(); return; }
-            const auto count = std::min<size_t>(queued_, Limit - active_count_);
+            if (active_count_ == limit_ && !rotate()) { storage_error(); return; }
+            const auto count = std::min<size_t>(queued_, limit_ - active_count_);
             FILE* file = std::fopen(active_path_, "r+b");
             if (!file && errno == ENOENT) file = std::fopen(active_path_, "w+b");
             if (!file) { storage_error(); return; }
@@ -110,28 +114,35 @@ private:
     static uint32_t checksum(const Row& row) {
         return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t*>(&row) + sizeof row.crc, sizeof row - sizeof row.crc);
     }
-    static uint32_t count(const char* path) {
+    uint32_t count(const char* path) const {
         struct stat info{};
         if (stat(path, &info) != 0 || info.st_size < 0) return 0;
-        return std::min<size_t>(info.st_size / sizeof(Row), Limit);
+        return std::min<size_t>(info.st_size / sizeof(Row), limit_);
     }
     bool rotate() {
-        if (std::remove(old_path_) != 0 && errno != ENOENT) return false;
-        old_count_ = 0;
+        if (!use_flash) {
+            if (std::remove(old_path_) != 0 && errno != ENOENT) return false;
+            old_count_ = 0;
+        }
         if (std::rename(active_path_, old_path_) != 0) return false;
         old_count_ = active_count_;
         base_ += active_count_;
         active_count_ = 0;
         return true;
     }
-    const char* active_path_;
-    const char* old_path_;
-    std::array<Row, Batch> queue_{};
+    const char* active_path_ = nullptr;
+    const char* old_path_ = nullptr;
+    size_t limit_ = 0, batch_ = MaxBatch;
+    std::array<Row, MaxBatch> queue_{};
     uint32_t base_ = 1, active_count_ = 0, old_count_ = 0, queued_ = 0;
 };
 
-Log<PacketRow, 16384, 4> packets("/sdcard/pk6.bin", "/sdcard/pk6.old");
-Log<ChatRow, 1024, 2> chats("/sdcard/chat6.bin", "/sdcard/chat6.old");
+constexpr size_t flash_packets = 768, flash_chats = 192;
+constexpr size_t packet_batch = 32, chat_batch = 8;
+static_assert((flash_packets * sizeof(PacketRow) + flash_chats * sizeof(ChatRow)) * 2 < 768 * 1024,
+              "Leave at least 256 KiB free in the flash history filesystem");
+Log<PacketRow, board::flash_storage ? packet_batch : 4> packets;
+Log<ChatRow, board::flash_storage ? chat_batch : 2> chats;
 
 void remember(PacketHash hash) {
     seen_chat[seen_cursor] = hash;
@@ -140,12 +151,18 @@ void remember(PacketHash hash) {
 }
 } // namespace
 
-void start(bool sd_ready) {
-    mounted = sd_ready;
+void start(bool sd_ready, bool flash_ready) {
+    use_flash = !sd_ready && flash_ready;
+    mounted = sd_ready || use_flash;
     boot = esp_random();
     if (!mounted) return;
-    packets.start();
-    chats.start();
+    if (use_flash) {
+        packets.start("/history/pk6.bin", "/history/pk6.old", flash_packets, packet_batch);
+        chats.start("/history/chat6.bin", "/history/chat6.old", flash_chats, chat_batch);
+    } else {
+        packets.start("/sdcard/pk6.bin", "/sdcard/pk6.old", 16384, 4);
+        chats.start("/sdcard/chat6.bin", "/sdcard/chat6.old", 1024, 2);
+    }
     // Read the most recent committed hashes in order, preserving dedup on reboot.
     const auto start = chats.end() - std::min<uint32_t>(seen_chat.size(), chats.end() - chats.begin());
     auto cursor = start;
@@ -157,18 +174,18 @@ uint32_t failures() { return failed; }
 bool batch_ready() { return packets.batch_ready() || chats.batch_ready(); }
 
 void flush_due(int64_t now_ms, bool force) {
-    if (!mounted || (!force && now_ms - last_flush < flush_interval)) return;
+    if (!mounted || (!force && now_ms - last_flush < (use_flash ? flash_interval : sd_interval))) return;
     const auto start = esp_timer_get_time();
     const bool log_chat = diagnostics::enabled() && chats.pending();
     chats.flush(log_chat ? +[](const ChatRow& row) {
         DIAG_LOG("Chat stored hash=%s t_ms=%" PRId64, meshmon::hash_text(row.hash).c_str(), esp_timer_get_time() / 1000);
     } : nullptr);
-    if (log_chat) DIAG_LOG("Chat SD batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
+    if (log_chat) DIAG_LOG("Chat storage batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
                            esp_timer_get_time() - start, esp_timer_get_time() / 1000);
     const auto packet_start = esp_timer_get_time();
     packets.flush();
     if (esp_timer_get_time() - packet_start >= 20'000)
-        DIAG_LOG("Packet SD batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
+        DIAG_LOG("Packet storage batch elapsed_us=%" PRId64 " t_ms=%" PRId64,
                  esp_timer_get_time() - packet_start, esp_timer_get_time() / 1000);
     last_flush = now_ms;
 }
@@ -223,7 +240,7 @@ void record(const meshmon::Observation& report, const meshmon::Registry& registr
                          esp_timer_get_time() / 1000, esp_timer_get_time() - started, chat.message.sent_at, row.utc);
                 if (chats.push(chat)) remember(chat.hash);
                 else DIAG_LOG("Chat rejected hash=%s reason=%s", meshmon::hash_text(row.hash).c_str(),
-                              mounted ? "history-queue-full" : "sd-unavailable");
+                              mounted ? "history-queue-full" : "storage-unavailable");
             } else {
                 DIAG_LOG("Chat rejected hash=%s reason=%s", meshmon::hash_text(row.hash).c_str(),
                          meshmon::chat_decode_reason(code));

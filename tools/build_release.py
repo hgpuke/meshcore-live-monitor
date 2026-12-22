@@ -84,36 +84,50 @@ def verify_and_merge(build, destination, esptool):
     return info
 
 
-def add_checked_map(files, directory, name, size, crc):
-    data = (directory / name).read_bytes()
+def add_checked_map(files, read, name, size, crc):
+    data = read(name)
     if name in files or (len(data), crc32(data)) != (int(size), int(crc)):
         raise ValueError(f"Duplicate or invalid map-library member: {name}")
-    if name.endswith(".lpm") and not data.startswith(b"LPM2"):
+    if name.endswith(".lpm") and (not 28 <= len(data) <= 512 * 1024 or not data.startswith(b"LPM2")):
         raise ValueError(f"Invalid LPM2 header: {name}")
+    if name == "MAP-LICENSE.txt" and not 1 <= len(data) <= 32 * 1024:
+        raise ValueError("Invalid map license size")
     files[name] = data
 
 
-def map_files(directory):
-    manifest = (directory / "library.txt").read_bytes()
+def checked_library(read):
+    manifest = read("library.txt")
     header, *rows = manifest.decode("ascii").splitlines()
     magic, version, count, license_size, license_crc, region_size, region_crc = header.split()
-    if magic != "LPM2-LIBRARY" or version != "2" or int(count) != len(rows):
+    if (magic != "LPM2-LIBRARY" or version != "2" or not 1 <= int(count) <= 4096
+            or int(count) != len(rows) or not manifest.endswith(b"\n") or len(manifest) > 256 * 1024):
         raise ValueError("Invalid map manifest header or row count")
 
     maps = {"library.txt": manifest}
-    add_checked_map(maps, directory, "MAP-LICENSE.txt", license_size, license_crc)
-    add_checked_map(maps, directory, "lpi.lpm", region_size, region_crc)
+    add_checked_map(maps, read, "MAP-LICENSE.txt", license_size, license_crc)
+    add_checked_map(maps, read, "lpi.lpm", region_size, region_crc)
     for row in rows:
         name, *bounds_and_scales, size, crc = row.split()
-        if len(bounds_and_scales) != 6 or not re.fullmatch(r"[a-zA-Z0-9_-]+\.lpm", name):
+        if len(bounds_and_scales) != 6 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,52}\.lpm", name):
             raise ValueError(f"Invalid map entry: {name}")
-        add_checked_map(maps, directory, name, size, crc)
+        west, north, east, south, minimum, maximum = map(int, bounds_and_scales)
+        world = 1 << 20
+        if not (0 <= west < east <= world and 0 <= north < south <= world and
+                east - west <= 65535 and south - north <= 65535 and 185 <= minimum <= maximum <= 960):
+            raise ValueError(f"Invalid map bounds or scale: {name}")
+        add_checked_map(maps, read, name, size, crc)
+    return maps
+
+
+def map_files(directory):
+    maps = checked_library(lambda name: (directory / name).read_bytes())
     if {name for name in maps if name.endswith(".lpm")} != {p.name for p in directory.glob("*.lpm")}:
         raise ValueError("Map manifest and directory contain different LPM2 files")
     regional = maps["lpi.lpm"]
     if b"URB1" not in regional:
         raise ValueError("Regional map has no URB1 settlement layer")
     region_checksum = crc32(regional)
+    count = len(maps) - 3
     print(f"Verified {count} detail sheets and regional URB1 map CRC {region_checksum:08x}.")
     return {f"maps/a/{name}": data for name, data in maps.items()}, int(count), region_checksum
 

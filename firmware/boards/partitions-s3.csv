@@ -1,0 +1,9 @@
+# Name, Type, SubType, Offset, Size, Flags
+nvs, data, nvs, 0x9000, 0x6000,
+phy_init, data, phy, 0xf000, 0x1000,
+factory, app, factory, 0x10000, 4M,
+maps, data, 0x41, 0x410000, 8M, readonly
+nodes, data, 0x40, 0xc10000, 512K,
+state, data, littlefs, 0xc90000, 2M,
+history, data, littlefs, 0xe90000, 1M,
+wifi_cfg, data, nvs, 0xf90000, 24K,

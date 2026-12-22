@@ -2,6 +2,7 @@
 
 #include "core/json_fields.hpp"
 #include "map_library.hpp"
+#include "flash_maps.hpp"
 #include "memory.hpp"
 #include "sd_maintenance.hpp"
 
@@ -27,20 +28,26 @@ void DetailMaps::release() {
     strip_ = {};
 }
 
-void DetailMaps::read_manifest() {
+void DetailMaps::read_manifest(bool flash_ready) {
     release();
     entries_.clear();
-    slot_ = map_library::active_slot();
-    if (slot_) {
+    library_dir_[0] = '\0';
+    if (flash_ready) {
+        std::snprintf(library_dir_, sizeof library_dir_, "%s", flash_maps::root);
+    } else if (const auto slot = map_library::active_slot()) {
+        std::snprintf(library_dir_, sizeof library_dir_, "/sdcard/maps/%c", slot);
+    }
+    if (*library_dir_) {
         char path[96];
-        std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, map_library::manifest);
+        std::snprintf(path, sizeof path, "%s/%s", library_dir_, map_library::manifest);
         map_library::Reader library(path);
         if (library.valid()) {
-            ESP_LOGI(tag, "Detail library %c: %zu maps, regional CRC=%08" PRIx32,
-                     slot_, library.count(), library.regional_info().crc);
+            ESP_LOGI(tag, "Detail library %s: %zu maps, regional CRC=%08" PRIx32,
+                     library_dir_, library.count(), library.regional_info().crc);
+            if (flash_ready) return;
         } else {
-            ESP_LOGW(tag, "Invalid map library in slot %c", slot_);
-            slot_ = '\0';
+            ESP_LOGW(tag, "Invalid map library in %s", library_dir_);
+            library_dir_[0] = '\0';
         }
     }
 
@@ -89,7 +96,7 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
         strip_.project(view);
         return true;
     }
-    sd_maintenance::recover_map(path);
+    if (std::string_view(path).find("/sdcard/") == 0) sd_maintenance::recover_map(path);
     // Both are rebuilt for the selected view. Keep the regional geometry and
     // its source offsets so falling back only has to reread the labels.
     urban.release();
@@ -100,7 +107,7 @@ bool DetailMaps::load_sheet(const char* path, const MapWindow& bounds, const Vie
     MapData::Size size{};
     StripMap::HeapCheck heap{};
     // Keep a small margin so a short drag can reuse the loaded geometry.
-    for (const int margin : {16, 2}) {
+    for (const int margin : {has_psram() ? 64 : 16, 2}) {
         const auto candidate = window(margin);
         std::ifstream file(path, std::ios::binary);
         if (!file) {
@@ -172,19 +179,19 @@ void DetailMaps::select(const Viewport& view, MapData& region, UrbanMap& urban) 
         return;
     }
     const bool was_active = active_;
-    if (slot_ && scale >= 0.185) {
+    if (*library_dir_ && scale >= 0.185) {
         char path[96];
-        std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, map_library::manifest);
+        std::snprintf(path, sizeof path, "%s/%s", library_dir_, map_library::manifest);
         map_library::Reader library(path);
         map_library::Sheet sheet;
         while (library.next(sheet)) {
             if (scale * 1000 < sheet.min || scale * 1000 > sheet.max) continue;
             const MapWindow bounds{{double(sheet.west), double(sheet.north)}, {double(sheet.east), double(sheet.south)}};
             if (!covers(bounds)) continue;
-            std::snprintf(path, sizeof path, "/sdcard/maps/%c/%s", slot_, sheet.name);
+            std::snprintf(path, sizeof path, "%s/%s", library_dir_, sheet.name);
             if (load_sheet(path, bounds, view, region, urban)) return;
         }
-        if (!library.complete()) ESP_LOGW(tag, "Invalid map library in slot %c", slot_);
+        if (!library.complete()) ESP_LOGW(tag, "Invalid map library in %s", library_dir_);
     }
     for (const auto& entry : entries_) {
         const MapWindow bounds{{entry.west, entry.north}, {entry.east, entry.south}};

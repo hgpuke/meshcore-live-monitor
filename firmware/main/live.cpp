@@ -9,6 +9,8 @@
 #include "esp_wifi.h"
 #include "mqtt_client.h"
 #include "nvs_flash.h"
+#include "nvs.h"
+#include "board.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -71,7 +73,21 @@ bool read_line(FILE* file, uint8_t* result, size_t capacity) {
     return true;
 }
 
+bool load_wifi_flash(wifi_config_t& config) {
+    if (nvs_flash_init_partition("wifi_cfg") != ESP_OK) return false;
+    nvs_handle_t handle;
+    if (nvs_open_from_partition("wifi_cfg", "meshmon_wifi", NVS_READONLY, &handle) != ESP_OK) return false;
+    size_t ssid = sizeof config.sta.ssid, password = sizeof config.sta.password;
+    const bool ok = nvs_get_blob(handle, "ssid", config.sta.ssid, &ssid) == ESP_OK && ssid && config.sta.ssid[0] &&
+                    nvs_get_blob(handle, "password", config.sta.password, &password) == ESP_OK &&
+                    (password == 1 || (password >= 8 && password <= 64));
+    nvs_close(handle);
+    return ok;
+}
+
 bool load_wifi(wifi_config_t& config) {
+    if (board::flash_storage && load_wifi_flash(config)) return true;
+    config = {};
     FILE* file = std::fopen(wifi_file, "r");
     if (!file) return false;
     const bool ok = read_line(file, config.sta.ssid, sizeof config.sta.ssid) &&
@@ -369,7 +385,7 @@ void connect_wifi() {
 void start() {
     wifi_config_t config{};
     if (!load_wifi(config)) {
-        ESP_LOGW(tag, "Missing or invalid %s", wifi_file);
+        ESP_LOGW(tag, "Missing or invalid %s", board::flash_storage ? "WiFi settings in wifi_cfg or /sdcard/wifi.txt" : wifi_file);
         return;
     }
     const auto result = init_wifi(config);

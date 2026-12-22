@@ -24,8 +24,15 @@
 namespace node_refresh {
 namespace {
 using namespace meshmon;
-constexpr char download[] = "/sdcard/nodes-lpi.http", staged[] = "/sdcard/nodes-lpi.mnr.part";
-constexpr char legacy[] = "/sdcard/nodes-lpi.json", journal[] = "/sdcard/nodes-lpi.changes";
+constexpr auto download = board::flash_storage ? "/state/nodes-lpi.http" : "/sdcard/nodes-lpi.http";
+constexpr auto staged = board::flash_storage ? "/state/nodes-lpi.mnr.part" : "/sdcard/nodes-lpi.mnr.part";
+constexpr auto journal = board::flash_storage ? "/state/nodes-lpi.changes" : "/sdcard/nodes-lpi.changes";
+constexpr char legacy[] = "/sdcard/nodes-lpi.json";
+
+bool commit_snapshot() {
+    if (board::flash_storage) return std::rename(staged, cache) == 0;
+    return sd_maintenance::commit_staged_file(cache);
+}
 constexpr size_t max_body = 1024 * 1024, max_token = 1024;
 constexpr int64_t request_budget_us = 90'000'000;
 constexpr size_t heap_reserve = 36 * 1024, tls_block = 16 * 1024;
@@ -249,7 +256,7 @@ bool save_header(FILE* file, size_t count, const std::array<uint8_t, 32>& uncert
 bool next_file(File& file, size_t count, const std::array<uint8_t, 32>& uncertain) {
     const bool ready = save_header(file.get(), count, uncertain);
     const bool closed = std::fclose(file.release()) == 0;
-    return ready && closed && sd_maintenance::commit_staged_file(cache);
+    return ready && closed && commit_snapshot();
 }
 
 void put32(uint8_t* out, uint32_t n) {
@@ -404,7 +411,7 @@ bool install(Registry& registry, FILE* file, const NodeSnapshot& source) {
         }};
     registry.unmap();
     if (!install_node_flash(file, source, flash, buffer.get())) {
-        ESP_LOGE(tag, "Node flash update incomplete; retrying from committed SD copy");
+        ESP_LOGE(tag, "Node flash update incomplete; retrying from committed snapshot");
         return false;
     }
     const auto saved = NodeSnapshot::open(mapped, partition->size);
@@ -469,7 +476,7 @@ bool can_grow(size_t bytes) {
 
 bool load_cache(Registry& registry) try {
     if (!map_partition()) return false;
-    sd_maintenance::recover_map(cache);
+    if (!board::flash_storage) sd_maintenance::recover_map(cache);
     File file(open_node_file(cache, "rb"), std::fclose);
     const auto source = file ? check_node_file(file.get(), partition_bytes) : std::nullopt;
     if (source) {
@@ -488,11 +495,11 @@ bool load_cache(Registry& registry) try {
             bool saved = output && std::fwrite(mapped, 1, old->size(), output.get()) == old->size() &&
                          !std::fflush(output.get()) && !fsync(fileno(output.get()));
             if (output) saved = !std::fclose(output.release()) && saved;
-            if (saved && sd_maintenance::commit_staged_file(cache)) {
-                ESP_LOGW(tag, "Recovered missing or invalid SD node snapshot from flash");
+            if (saved && commit_snapshot()) {
+                ESP_LOGW(tag, "Recovered missing or invalid node snapshot from flash");
             } else {
                 std::remove(staged);
-                ESP_LOGW(tag, "SD node snapshot unavailable; using validated flash copy");
+                ESP_LOGW(tag, "Node snapshot file unavailable; using validated flash copy");
             }
         } else if (migrate(registry)) {
             if (!install_committed(registry)) return false;
@@ -523,9 +530,9 @@ static bool checkpoint(Registry& registry) {
     }
     const auto ok = registry.write_binary(file.get()) && fsync(fileno(file.get())) == 0;
     const auto closed = std::fclose(file.release()) == 0;
-    if (!ok || !closed || !sd_maintenance::commit_staged_file(cache)) {
+    if (!ok || !closed || !commit_snapshot()) {
         std::remove(staged);
-        ESP_LOGW(tag, "Could not checkpoint node registry on SD");
+        ESP_LOGW(tag, "Could not checkpoint node registry");
         return false;
     }
     if (!install_committed(registry)) return false;
@@ -619,7 +626,7 @@ bool refresh(Registry& registry) {
         if (!ok) {
             output.reset();
             std::remove(staged);
-            ESP_LOGW(tag, "CoreScope refresh rejected (HTTP, invalid list, capacity, heap or SD); keeping cache");
+            ESP_LOGW(tag, "CoreScope refresh rejected (HTTP, invalid list, capacity, heap or storage); keeping cache");
             registry.release_unused_activity();
             return false;
         }
