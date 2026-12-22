@@ -1,7 +1,9 @@
 # Install on a Freenove FNK0114S
 
+For the ESP32-S3 FNK0104N and FNK0104S, see the [S3 installation guide (Swedish)](ESP32-S3.sv.md).
+
 You need the **FNK0114S**, a USB data cable, a FAT32 microSD card and internet
-access on a 2.4 GHz Wi-Fi network. This is the only verified board model.
+access on a 2.4 GHz Wi-Fi network. The previous beta was tested on this board.
 You can install it with downloaded files and a flash tool. No ESP-IDF or
 programming is required.
 

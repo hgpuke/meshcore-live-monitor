@@ -2,8 +2,8 @@
 
 A standalone touchscreen for watching observed MeshCore traffic in
 Östergötland, Sweden. The Freenove display runs on power and Wi-Fi with maps
-and history on a microSD card. No separate server, computer or MeshCore radio
-is needed during operation.
+and history on a microSD card or in internal flash, depending on the board.
+The display operates independently over Wi-Fi.
 
 MeshCore Live Monitor is an independent hobby project and is unaffiliated with
 the MeshCore project. The first public release is planned as a beta.
@@ -28,11 +28,15 @@ Keep map attribution visible and remove location metadata and private traffic.
 - Read the Public Chat channel and browse the local chat history.
 - Inspect packet events, receiver observations and hexadecimal packet data.
 - View traffic statistics, including event counts over the last hour and day.
-- Switch between light and dark themes. Packet and chat history stays on microSD.
+- Switch between light and dark themes. Packet and chat history stays on the device.
 
 ## Install on the display
 
-The only verified board is **Freenove FNK0114S**, with an ESP32, 4 MiB flash,
+The ESP32-S3 profiles for **FNK0104N** and **FNK0104S** have internal maps,
+Wi-Fi provisioning and history. See the [S3 build and installation guide (Swedish)](docs/ESP32-S3.sv.md)
+and [test report (Swedish)](docs/BOARD_TESTS.sv.md) for their verification status.
+
+The previous beta was tested on **Freenove FNK0114S**, with an ESP32, 4 MiB flash,
 a 480 × 320 ST7796 display, resistive touch and no PSRAM. [Board reference](https://docs.freenove.com/projects/fnk0103/en/latest/fnk0103/codes/tutorial/Freenove_ESP32_Display.html) You need a FAT32 microSD card,
 a data-capable USB cable and 2.4 GHz Wi-Fi with internet access.
 
@@ -49,9 +53,9 @@ For daily use, see the [English user guide](docs/USER_GUIDE.en.md) ·
 The shared C++ core decodes packets, groups receiver observations, and
 reconstructs links with known positions. The ESP-IDF firmware draws the map
 with LVGL, subscribes to Meshat over MQTT/TLS, refreshes the node cache from
-CoreScope over HTTPS and stores history on microSD. It keeps the authoritative
-node registry on the card and maps a read copy from a dedicated 320 KiB flash
-partition. The Linux LVGL/SDL emulator supports live maps and replay. The
+CoreScope over HTTPS and stores history locally. FNK0114S keeps its authoritative
+node registry on microSD. S3 keeps it in a LittleFS partition. Both map a read copy
+from a dedicated flash partition. The Linux LVGL/SDL emulator supports live maps and replay. The
 chat, packet monitor, statistics and microSD history views are firmware features. [Architecture](ARCHITECTURE.md)
 
 Build the Linux emulator on Debian or Ubuntu with these commands.
@@ -65,19 +69,14 @@ python3 tools/make_map.py
 ```
 
 For firmware development, install and activate ESP-IDF **6.1** with the
-`esp32` toolchain. The existing firmware build uses LVGL's project-supplied
-`firmware/lv_conf.h`. In a clean checkout, stage the pinned upstream LVGL
-source without its optional ESP-IDF `Kconfig` so it uses that header.
+ESP32 and ESP32-S3 toolchains. Select a board and use its own build directory.
+The first build downloads the pinned LVGL, JSON header and ESP-IDF components.
 
 ```sh
-mkdir -p deps/lvgl
-curl -fL https://github.com/lvgl/lvgl/archive/refs/tags/v9.5.0.tar.gz -o deps/lvgl-9.5.0.tar.gz
-printf '%s  %s\n' 34a955cdf3a2d005507b704e87357af669a114523b6d3f77b5344fdc68717bc6 deps/lvgl-9.5.0.tar.gz | sha256sum -c - &&
-    tar -xzf deps/lvgl-9.5.0.tar.gz -C deps/lvgl --strip-components=1 --exclude='lvgl-9.5.0/Kconfig' &&
-    EXTRA_CXXFLAGS="-fmacro-prefix-map=$PWD=." idf.py -C firmware -B "$PWD/build-esp32" build
+board=FNK0114S  # or FNK0104N or FNK0104S
+idf.py -C firmware -B "$PWD/build-$board" -DMESHMON_BOARD="$board" build
 ```
 
-The build downloads the pinned JSON header and ESP-IDF registry components.
 Private replay fixtures are maintained locally. To replay your own capture,
 add `--replay capture.jsonl --nodes nodes.json --no-cache` to the emulator
 command in place of its live options. The capture-based regression tests
@@ -91,7 +90,7 @@ unknown. “Public Chat” means messages decoded from the MeshCore public chann
 and seen by that feed. The monitor receives passively. Dense traffic can reach
 the rendering limits, and memory pressure can cause a fallback to the
 regional map. Node positions populate after the first successful CoreScope
-sync on a new SD card.
+sync on a new installation.
 
 Please open a GitHub issue using the bug or feature template. Include the
 release, board and reproduction steps. Remove credentials, chat text and
