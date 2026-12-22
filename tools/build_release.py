@@ -86,7 +86,8 @@ def verify_and_merge(build, destination, esptool):
 
 def add_checked_map(files, read, name, size, crc):
     data = read(name)
-    if name in files or (len(data), crc32(data)) != (int(size), int(crc)):
+    if (name in files or not size.isdecimal() or not crc.isdecimal() or
+            (len(data), crc32(data)) != (int(size), int(crc))):
         raise ValueError(f"Duplicate or invalid map-library member: {name}")
     if name.endswith(".lpm") and (not 28 <= len(data) <= 512 * 1024 or not data.startswith(b"LPM2")):
         raise ValueError(f"Invalid LPM2 header: {name}")
@@ -97,18 +98,19 @@ def add_checked_map(files, read, name, size, crc):
 
 def checked_library(read):
     manifest = read("library.txt")
-    header, *rows = manifest.decode("ascii").splitlines()
-    magic, version, count, license_size, license_crc, region_size, region_crc = header.split()
+    header, *rows, trailing = manifest.decode("ascii").split("\n")
+    magic, version, count, license_size, license_crc, region_size, region_crc = header.split(" ")
     if (magic != "LPM2-LIBRARY" or version != "2" or not 1 <= int(count) <= 4096
-            or int(count) != len(rows) or not manifest.endswith(b"\n") or len(manifest) > 256 * 1024):
+            or not count.isdecimal() or int(count) != len(rows) or trailing or len(header) >= 95 or len(manifest) > 256 * 1024):
         raise ValueError("Invalid map manifest header or row count")
 
     maps = {"library.txt": manifest}
     add_checked_map(maps, read, "MAP-LICENSE.txt", license_size, license_crc)
     add_checked_map(maps, read, "lpi.lpm", region_size, region_crc)
     for row in rows:
-        name, *bounds_and_scales, size, crc = row.split()
-        if len(bounds_and_scales) != 6 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,52}\.lpm", name):
+        name, *bounds_and_scales, size, crc = row.split(" ")
+        if (len(row) >= 159 or len(bounds_and_scales) != 6 or not all(field.isdecimal() for field in bounds_and_scales) or
+                not re.fullmatch(r"[a-zA-Z0-9_-]{1,52}\.lpm", name)):
             raise ValueError(f"Invalid map entry: {name}")
         west, north, east, south, minimum, maximum = map(int, bounds_and_scales)
         world = 1 << 20
