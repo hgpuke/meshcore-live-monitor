@@ -457,7 +457,7 @@ void render_traffic(int64_t now, live::Status status) {
                  " redraws=%" PRIu32 " avg_us=%" PRIu32 " max_us=%" PRIu32 " map_px=%" PRIu32,
                  stats.links, stats.route_claim_drops, stats.route_delivered_drops, batches, batches ? sum_us / batches : 0, max_us, map_pixels_sent);
         DIAG_LOG("Monitor: frame_rejections=%" PRIu64 " event_evictions=%" PRIu64
-                 " visual_rejections=%" PRIu32 " sd_errors=%" PRIu32 " main_stack_unused_min=%u B",
+                 " visual_rejections=%" PRIu32 " history_errors=%" PRIu32 " main_stack_unused_min=%u B",
                  stats.frame_capacity_drops, stats.event_evictions, traffic_view.capacity_drops(), history::failures(),
                  unsigned(uxTaskGetStackHighWaterMark(nullptr)));
         DIAG_LOG("Visual capacity: trace_rejections=%" PRIu32 " animation_rejections=%" PRIu32,

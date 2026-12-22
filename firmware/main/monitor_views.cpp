@@ -377,7 +377,7 @@ void draw_packets(const meshmon::Registry& registry) {
 void draw_list(const meshmon::Registry* registry, uint32_t begin, uint32_t end) {
     enabled(older_button, shown && list->rows[shown - 1] > begin);
     enabled(newer_button, shown && list->rows[0] + 1 < end);
-    lv_label_set_text_static(body, shown ? "" : history::available() ? "Ingen historik för urvalet" : "SD-kort saknas");
+    lv_label_set_text_static(body, shown ? "" : history::available() ? "Ingen historik för urvalet" : "Historiklagring saknas");
     if (current == View::Chat) draw_chat();
     else draw_packets(*registry);
 }
@@ -569,7 +569,7 @@ template<class Series>
 void plot_buckets(lv_layer_t* layer, lv_area_t box, const Series& series, const char* title) {
     draw_text(layer, title, {box.x1, box.y1, box.x2, box.y1 + 14}, &map_text);
     if (!activity->time || !history::available()) {
-        draw_text(layer, history::available() ? "Väntar på synkad klocka" : "SD-historik saknas",
+        draw_text(layer, history::available() ? "Väntar på synkad klocka" : "Historiklagring saknas",
                   {box.x1, box.y1 + 24, box.x2, box.y1 + 45});
         return;
     }
@@ -674,7 +674,7 @@ void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summ
         std::snprintf(text, sizeof text,
              "Sedan start: %zu noder    %" PRIu32 " rapporter    %" PRIu64 " händelser"
              "\nMQTT: kö %" PRIu32 "    storlek %" PRIu32 "    fragment %" PRIu32 "    avbrott %" PRIu32
-             "\nFiltrerade %" PRIu32 "    Avkodning %" PRIu64 "    SD-fel %" PRIu32
+             "\nFiltrerade %" PRIu32 "    Avkodning %" PRIu64 "    Historikfel %" PRIu32
              "\nKapacitet: rutt %" PRIu64 "/%" PRIu64 "    ramar %" PRIu64 "    visning %" PRIu32
              "\nHändelser ersatta i ruttcachen: %" PRIu64,
              observed, status.reports, traffic.events, status.queue_full, status.oversized, status.malformed,
@@ -682,7 +682,7 @@ void update_stats(const meshmon::Registry& registry, meshmon::MonitorStats& summ
              traffic.route_delivered_drops, traffic.frame_capacity_drops, presentation_drops, traffic.event_evictions);
         chart_stats = &summary;
         if (activity) {
-            lv_label_set_text_static(graph_legend, activity->loading() ? "Läser SD-historik ..."
+            lv_label_set_text_static(graph_legend, activity->loading() ? "Läser historik ..."
                 : "Grå = ofullständigt intervall  ·  streck = data saknas  ·  svensk tid");
             for (auto* chart : charts) lv_obj_invalidate(chart);
         }
