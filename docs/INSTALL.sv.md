@@ -1,8 +1,10 @@
 # Installera på Freenove FNK0114S
 
+För ESP32-S3-korten FNK0104N och FNK0104S finns en [separat installationsguide](ESP32-S3.sv.md).
+
 Du behöver en **FNK0114S**, en USB-datakabel, ett FAT32-formaterat microSD-kort
-och ett WiFi-nät på 2,4 GHz med internetåtkomst. FNK0114S är den enda
-verifierade kortmodellen. Du installerar med nedladdade filer och ett
+och ett WiFi-nät på 2,4 GHz med internetåtkomst. Den tidigare betan provades
+på FNK0114S. Du installerar med nedladdade filer och ett
 flashverktyg. ESP-IDF och programmering behövs inte.
 
 Se [användarhandledningen](USER_GUIDE.sv.md) för kartan, chatten,

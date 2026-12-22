@@ -1,5 +1,7 @@
 # Arkitektur
 
+Kortprofilerna delar LVGL- och MeshCore-applikationen. Texten nedan beskriver FNK0114S med SD. ESP32-S3-profilerna använder minnesmappad LPM2, beständig LittleFS-lagring och valfri SD-historik. Se [S3-guiden](docs/ESP32-S3.sv.md) för partitionerna, hårdvarulagret och profilvalet.
+
 `src/core` är C++17. Den innehåller nodregister, paketavkodare, trafikmotor, Web Mercator-projektion och gränssnittet för dataströmmar. Plattformen tillhandahåller SHA-256 och Ed25519. Linux har OpenSSL, TLS-prenumeration genom libmosquitto och asynkron HTTPS-hämtning med curl.
 
 ## Noder och paketvägar
